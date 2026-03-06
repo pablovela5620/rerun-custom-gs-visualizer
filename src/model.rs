@@ -36,6 +36,32 @@ pub struct ShCoefficients {
     pub coefficients: Vec<f32>,
 }
 
+#[derive(Clone, Debug)]
+pub struct RenderShCoefficients {
+    pub coeffs_per_channel: usize,
+    pub coefficients: Arc<[f32]>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RenderGaussianCloud {
+    pub means_world: Arc<[Vec3]>,
+    pub quats: Arc<[Quat]>,
+    pub scales: Arc<[Vec3]>,
+    pub opacities: Arc<[f32]>,
+    pub colors_dc: Arc<[[f32; 3]]>,
+    pub sh_coeffs: Option<RenderShCoefficients>,
+}
+
+impl RenderGaussianCloud {
+    pub fn len(&self) -> usize {
+        self.means_world.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.means_world.is_empty()
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct GaussianSet {
     pub means_world: Vec<Vec3>,
@@ -162,6 +188,50 @@ pub struct FrameTimingStats {
     pub cpu_total_ms: f32,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RendererPath {
+    #[default]
+    Unknown,
+    CpuProjection,
+    ComputeProjection,
+}
+
+impl RendererPath {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::CpuProjection => "cpu-fallback",
+            Self::ComputeProjection => "compute",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RendererPreference {
+    #[default]
+    Auto,
+    Cpu,
+    Compute,
+}
+
+impl RendererPreference {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Cpu => "cpu",
+            Self::Compute => "compute",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RendererDiagnostics {
+    pub renderer_path: RendererPath,
+    pub capability_tier: String,
+    pub backend_type: String,
+    pub storage_buffers_per_shader_stage: u32,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RenderStats {
     pub total_splats: usize,
@@ -176,10 +246,15 @@ pub struct RenderStats {
 pub struct SharedRenderState {
     pub controls: RenderControls,
     pub stats: RenderStats,
+    pub scene_generation: u64,
+    pub renderer: RendererDiagnostics,
 }
 
 pub static SHARED_RENDER_STATE: LazyLock<Arc<Mutex<SharedRenderState>>> =
     LazyLock::new(|| Arc::new(Mutex::new(SharedRenderState::default())));
+
+pub static REQUESTED_RENDERER_PREFERENCE: LazyLock<Mutex<RendererPreference>> =
+    LazyLock::new(|| Mutex::new(RendererPreference::Auto));
 
 #[derive(Clone, Debug)]
 pub struct CameraApproximation {
@@ -210,6 +285,12 @@ pub struct PreparedSplat {
     pub radius_ndc: f32,
     pub color_rgb: [f32; 3],
     pub opacity: f32,
+    pub camera_depth: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SortedSplatIndex {
+    pub splat_index: u32,
     pub camera_depth: f32,
 }
 

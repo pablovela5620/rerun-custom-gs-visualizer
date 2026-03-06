@@ -3555,6 +3555,8 @@ dependencies = [
  "glam",
  "image",
  "mimalloc",
+ "naga",
+ "rayon",
  "re_chunk",
  "re_crash_handler",
  "re_log",

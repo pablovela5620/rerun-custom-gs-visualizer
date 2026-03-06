@@ -10,6 +10,7 @@ clap = { version = "4.5", features = ["derive"] }
 glam = "0.30"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 mimalloc = "0.1"
+rayon = "1.11"
 re_crash_handler = "=0.30.0"
 re_log = "=0.30.0"
 re_log_channel = "=0.30.0"
@@ -33,4 +34,5 @@ tokio = { version = "1.50", features = ["macros", "rt-multi-thread"] }
 
 [dev-dependencies]
 approx = "0.5"
+naga = { version = "27.0.3", features = ["wgsl-in"] }
 tempfile = "3.20"

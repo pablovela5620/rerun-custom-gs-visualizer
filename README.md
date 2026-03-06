@@ -6,7 +6,7 @@ Native Rust Gaussian splat viewer built on top of Rerun 0.30.0. V1 extends the b
 
 - One static GraphDECO/Brush-style Gaussian `.ply` file.
 - View-dependent SH shading up to degree 4 when coefficients are present.
-- CPU frustum culling and back-to-front CPU depth sorting.
+- GPU compute projection on capable backends, with CPU fallback on constrained ones.
 - Screen-space projected splat rendering with instanced quads.
 - Separate debug overlay via built-in `Ellipsoids3D`.
 - Optional COLMAP sparse overlay from text `cameras.txt`, `images.txt`, and `points3D.txt`.
@@ -17,7 +17,7 @@ Native Rust Gaussian splat viewer built on top of Rerun 0.30.0. V1 extends the b
 
 - `.compressed.ply`.
 - Animated `.zip` splats or timelines.
-- GPU tile binning or GPU sorting.
+- GPU tile binning / tile-local rasterization.
 - Exact interoperability with every other transparent primitive in Rerun.
 - COLMAP binary files, rigs, or advanced camera models.
 
@@ -34,15 +34,14 @@ The loader converts every supported input format into a single `GaussianSet` mod
 At render time the custom visualizer queries `GaussianSplats3D` batches from the built-in spatial view, approximates the active camera from the current 3D eye controls, then:
 
 1. Builds a 3D covariance from quaternion plus anisotropic scale.
-2. Projects that covariance to 2D with a local Jacobian around the mean.
-3. Regularizes the resulting 2D covariance.
-4. Computes a conservative `n-sigma` screen-space radius.
-5. Frustum-culls and size-culls splats on CPU.
-6. Sorts visible splats back-to-front on CPU.
-7. Evaluates optional SH coefficients against the active view direction on CPU.
-8. Uploads compact projected instances to a custom transparent renderer.
+2. Builds a candidate list on CPU from cached world-space data.
+3. Preserves depth order on CPU so blending stays stable and predictable.
+4. On compute-capable backends, projects/culls/shades in GPU compute and writes the projected instances directly into the final draw buffer.
+5. On constrained backends, falls back to the CPU projection path.
 
 The WGSL shader expands each instance into a quad and evaluates the 2D Gaussian in the fragment stage with premultiplied alpha compositing.
+
+When the active `wgpu` backend does not support compute storage buffers for this renderer path, the app automatically falls back to the CPU projection path instead of failing at startup. This keeps the viewer usable on constrained EGL/GLES setups while preserving the compute path on capable Vulkan/Metal/DX12 backends.
 
 ## Pixi setup
 
@@ -60,10 +59,15 @@ pixi run test
 pixi run fmt
 pixi run clippy
 pixi run run-release
+pixi run view-ply -- /absolute/path/to/scene.ply
+pixi run bench-ply -- /absolute/path/to/scene.ply
 pixi run example-splat
 pixi run example-chair
+pixi run bench-reference
+pixi run compare-chair
 pixi run brush-build
 pixi run brush-train-chair
+pixi run view-ply-brush -- /absolute/path/to/scene.ply
 pixi run example-splat-brush
 pixi run example-chair-brush
 ```
@@ -106,6 +110,15 @@ Launch the higher-quality chair reference export in this viewer:
 pixi run example-chair
 ```
 
+Benchmark the current performance reference on this machine:
+
+```bash
+pixi run bench-reference
+```
+
+That task forces Vulkan, disables vsync for the benchmark window, writes a JSON report under
+`.artifacts/bench/chair_reference.json`, and is the default benchmark target going forward.
+
 Open the same chair reference directly in Brush:
 
 ```bash
@@ -113,6 +126,14 @@ pixi run example-chair-brush
 ```
 
 Both `example-chair` tasks use `camera_presets/chair_example.json` for the same reason.
+
+Capture the shared chair preset in Brush, Rerun CPU mode, and Rerun compute mode:
+
+```bash
+pixi run compare-chair
+```
+
+That task writes screenshots and logs under `.artifacts/render_compare/`.
 
 Regenerate the Brush chair reference from the vendored Brush snapshot:
 
@@ -148,6 +169,11 @@ Available CLI flags:
 - `--images <path>`
 - `--max-splats <n>`
 - `--camera-preset <path>`
+- `--wgpu-backend <vulkan|metal|dx12|gl>`
+- `--renderer-path <auto|cpu|compute>`
+- `--benchmark-seconds <seconds>`
+- `--benchmark-warmup-seconds <seconds>`
+- `--benchmark-json <path>`
 
 ## Included example assets
 
@@ -171,11 +197,12 @@ The left panel exposes:
 
 - The CPU projection path currently approximates the active Rerun camera from the Spatial3D eye-control blueprint rather than reading the exact internal renderer camera state.
 - Camera preset support currently seeds pose through `EyeControls3D`; Rerun still uses the built-in Spatial3D default perspective FOV, so the checked-in comparison presets use `55` degrees to match it.
-- Transparent ordering is global CPU sorting only. This is correct enough for V1 but not fast for very large clouds.
+- The highest-value benchmark path is now `pixi run bench-reference`, which uses the checked-in chair export as the stable performance target.
 - The debug ellipsoid overlay is capped and downsampled intentionally.
 - Only the common static PLY layout is supported in V1.
 - Brush still uses its own renderer and training pipeline, so exact blending and tonality may differ from this viewer even when both consume the same exported SH `.ply`.
-- Dense high-quality exports such as `examples/brush_chair_30000steps.ply` still reveal a projection/rasterization gap versus Brush. The remaining mismatch is in the render path, not in the PLY SH decode.
+- Dense high-quality exports such as `examples/brush_chair_30000steps.ply` still reveal a background/tone/blending gap versus Brush, but the current CPU and compute Rerun paths now match each other closely again from the shared chair preset.
+- Some Linux EGL/GLES backends report `max_storage_buffers_per_shader_stage == 0`; those machines now fall back to CPU projection automatically, which is slower than the compute path.
 - The app uses one entity per splat cloud, not per splat.
 
 ## Project layout
@@ -192,4 +219,4 @@ The left panel exposes:
 
 1. Replace the approximate camera bridge with exact Spatial3D render-camera data from Rerun internals.
 2. Add optional `.compressed.ply` support without changing the canonical model.
-3. Move culling and sort/binning toward GPU or tile-based paths for larger clouds.
+3. Reintroduce GPU compaction/binning only behind image-comparison checks against Brush and the CPU path.

@@ -1,6 +1,11 @@
 use glam::{Affine3A, Mat2, Mat3, Mat4, Quat, Vec2, Vec3};
 
-use crate::model::{CameraApproximation, PreparedSplat, ProjectedGaussian, SH_C0};
+use crate::model::{
+    CameraApproximation, DEFAULT_SIGMA_COVERAGE, PreparedSplat, ProjectedGaussian, SH_C0,
+};
+
+const BRUSH_COVARIANCE_BLUR_PX: f32 = 0.3;
+const BRUSH_VISIBILITY_ALPHA_THRESHOLD: f32 = 1.0 / 255.0;
 
 pub fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
@@ -196,6 +201,7 @@ pub fn project_gaussian_to_ndc(
     mean_world: Vec3,
     quat_world: Quat,
     scales_world: Vec3,
+    opacity: f32,
     min_radius_px: f32,
     sigma_coverage: f32,
 ) -> Option<ProjectedGaussian> {
@@ -205,60 +211,73 @@ pub fn project_gaussian_to_ndc(
         return None;
     }
 
-    let tan_half_fov_y = (camera.vertical_fov * 0.5).tan().max(1e-6);
-    let focal_y = 1.0 / tan_half_fov_y;
-    let focal_x = focal_y / camera.aspect_ratio.max(1e-6);
+    let opacity = opacity.clamp(0.0, 1.0);
+    if opacity < BRUSH_VISIBILITY_ALPHA_THRESHOLD {
+        return None;
+    }
 
-    let center_ndc = Vec2::new(
-        focal_x * mean_view.x / camera_depth,
-        focal_y * mean_view.y / camera_depth,
+    let viewport_size_px = camera.viewport_size_px.max(Vec2::ONE);
+    let pixel_center = viewport_size_px * 0.5;
+    let focal_ndc = Vec2::new(
+        camera.projection_from_view.x_axis.x,
+        camera.projection_from_view.y_axis.y,
     );
-    if !center_ndc.is_finite() {
+    let focal_px = focal_ndc * pixel_center;
+    let mean_camera = Vec3::new(mean_view.x, mean_view.y, camera_depth);
+    let mean_px = focal_px * mean_camera.truncate() / camera_depth + pixel_center;
+    if !mean_px.is_finite() {
         return None;
     }
 
     let rotation = Mat3::from_quat(normalize_quat_or_identity(quat_world));
     let scale_diag = Mat3::from_diagonal(scales_world.max(Vec3::splat(1e-6)).powf(2.0));
     let covariance_world = rotation * scale_diag * rotation.transpose();
-
-    let view_linear = mat3_from_affine(camera.view_from_world);
-    let covariance_view = view_linear * covariance_world * view_linear.transpose();
-
-    let inv_depth = 1.0 / camera_depth;
-    let inv_depth_sq = inv_depth * inv_depth;
-    let j00 = focal_x * inv_depth;
-    let j02 = focal_x * mean_view.x * inv_depth_sq;
-    let j11 = focal_y * inv_depth;
-    let j12 = focal_y * mean_view.y * inv_depth_sq;
-    // Project the 3D covariance with the local Jacobian around the mean:
-    // cov2d = J * cov_view * J^T.
-    // Keeping this as direct row-matrix-row products avoids the algebra mistakes that are easy
-    // to introduce when hand-expanding the mixed terms.
-    let row0 = Vec3::new(j00, 0.0, j02);
-    let row1 = Vec3::new(0.0, j11, j12);
-    let cov_times_row0 = covariance_view * row0;
-    let cov_times_row1 = covariance_view * row1;
-    let covariance_ndc = Mat2::from_cols(
-        Vec2::new(row0.dot(cov_times_row0), row0.dot(cov_times_row1)),
-        Vec2::new(row1.dot(cov_times_row0), row1.dot(cov_times_row1)),
+    let covariance_px = brush_covariance_in_pixels(
+        camera,
+        covariance_world,
+        mean_camera,
+        focal_px,
+        pixel_center,
     );
-    let covariance_ndc = regularize_covariance(covariance_ndc);
+    let covariance_px = compensate_covariance_px(covariance_px);
 
-    let radius_ndc = sigma_coverage * max_eigenvalue_2x2(covariance_ndc).sqrt();
-    if !radius_ndc.is_finite() {
+    let power_threshold = (opacity * 255.0).ln();
+    if !power_threshold.is_finite() || power_threshold <= 0.0 {
         return None;
     }
 
-    let px_radius = radius_ndc * 0.5 * camera.viewport_size_px.min_element().max(1.0);
+    let coverage_scale = (sigma_coverage / DEFAULT_SIGMA_COVERAGE).max(1e-4);
+    let extent_px = brush_bbox_extent_px(covariance_px, power_threshold) * coverage_scale;
+    if !extent_px.is_finite() {
+        return None;
+    }
+
+    let px_radius = extent_px.max_element();
     if px_radius < min_radius_px {
         return None;
     }
 
-    if center_ndc.x + radius_ndc < -1.0
-        || center_ndc.x - radius_ndc > 1.0
-        || center_ndc.y + radius_ndc < -1.0
-        || center_ndc.y - radius_ndc > 1.0
+    if mean_px.x + extent_px.x <= 0.0
+        || mean_px.x - extent_px.x >= viewport_size_px.x
+        || mean_px.y + extent_px.y <= 0.0
+        || mean_px.y - extent_px.y >= viewport_size_px.y
     {
+        return None;
+    }
+
+    let ndc_per_pixel = Vec2::new(2.0 / viewport_size_px.x, 2.0 / viewport_size_px.y);
+    let center_ndc = (mean_px - pixel_center) * ndc_per_pixel;
+    if !center_ndc.is_finite() {
+        return None;
+    }
+
+    // Brush computes the footprint in pixel space, then we convert to NDC because the existing
+    // quad renderer consumes center/radius/conic in NDC.
+    let covariance_ndc = pixel_covariance_to_ndc(covariance_px, viewport_size_px);
+    let covariance_ndc = regularize_covariance(covariance_ndc);
+    let extent_ndc = extent_px * ndc_per_pixel;
+    let radius_ndc = extent_ndc.max_element();
+    if !radius_ndc.is_finite() || radius_ndc <= 0.0 {
         return None;
     }
 
@@ -296,19 +315,12 @@ pub fn build_prepared_splat(
 
 fn regularize_covariance(covariance: Mat2) -> Mat2 {
     let mut covariance = covariance;
+    let off_diagonal = (0.5 * (covariance.x_axis.y + covariance.y_axis.x)).clamp(-1e6, 1e6);
     covariance.x_axis.x = covariance.x_axis.x.max(1e-8);
     covariance.y_axis.y = covariance.y_axis.y.max(1e-8);
-    covariance.y_axis.x = covariance.y_axis.x.clamp(-1e6, 1e6);
+    covariance.x_axis.y = off_diagonal;
+    covariance.y_axis.x = off_diagonal;
     covariance
-}
-
-fn max_eigenvalue_2x2(covariance: Mat2) -> f32 {
-    let a = covariance.x_axis.x;
-    let b = covariance.y_axis.x;
-    let c = covariance.y_axis.y;
-    let half_trace = 0.5 * (a + c);
-    let delta = (((a - c) * 0.5).powi(2) + b * b).sqrt();
-    (half_trace + delta).max(0.0)
 }
 
 fn mat3_from_affine(affine: Affine3A) -> Mat3 {
@@ -317,4 +329,72 @@ fn mat3_from_affine(affine: Affine3A) -> Mat3 {
         affine.matrix3.y_axis.into(),
         affine.matrix3.z_axis.into(),
     )
+}
+
+fn brush_covariance_in_pixels(
+    camera: &CameraApproximation,
+    covariance_world: Mat3,
+    mean_camera: Vec3,
+    focal_px: Vec2,
+    pixel_center: Vec2,
+) -> Mat2 {
+    let view_linear = mat3_from_affine(camera.view_from_world);
+    let covariance_view = view_linear * covariance_world * view_linear.transpose();
+    let (row0, row1) = brush_camera_jacobian_rows(
+        mean_camera,
+        focal_px,
+        camera.viewport_size_px.max(Vec2::ONE),
+        pixel_center,
+    );
+
+    let cov_times_row0 = covariance_view * row0;
+    let cov_times_row1 = covariance_view * row1;
+    let m00 = row0.dot(cov_times_row0);
+    let m01 = row0.dot(cov_times_row1);
+    let m11 = row1.dot(cov_times_row1);
+
+    regularize_covariance(Mat2::from_cols(Vec2::new(m00, m01), Vec2::new(m01, m11)))
+}
+
+fn brush_camera_jacobian_rows(
+    mean_camera: Vec3,
+    focal_px: Vec2,
+    viewport_size_px: Vec2,
+    pixel_center: Vec2,
+) -> (Vec3, Vec3) {
+    let lims_pos = (1.15 * viewport_size_px - pixel_center) / focal_px.max(Vec2::splat(1e-6));
+    let lims_neg = (-0.15 * viewport_size_px - pixel_center) / focal_px.max(Vec2::splat(1e-6));
+    let uv = mean_camera.truncate() / mean_camera.z.max(1e-6);
+    let uv_clipped = uv.clamp(lims_neg, lims_pos);
+    let duv_dxy = focal_px / mean_camera.z.max(1e-6);
+
+    (
+        Vec3::new(duv_dxy.x, 0.0, -duv_dxy.x * uv_clipped.x),
+        Vec3::new(0.0, duv_dxy.y, -duv_dxy.y * uv_clipped.y),
+    )
+}
+
+fn compensate_covariance_px(covariance_px: Mat2) -> Mat2 {
+    let mut covariance_px = regularize_covariance(covariance_px);
+    covariance_px.x_axis.x += BRUSH_COVARIANCE_BLUR_PX;
+    covariance_px.y_axis.y += BRUSH_COVARIANCE_BLUR_PX;
+    regularize_covariance(covariance_px)
+}
+
+fn brush_bbox_extent_px(covariance_px: Mat2, power_threshold: f32) -> Vec2 {
+    Vec2::new(
+        (2.0 * power_threshold * covariance_px.x_axis.x.max(0.0)).sqrt(),
+        (2.0 * power_threshold * covariance_px.y_axis.y.max(0.0)).sqrt(),
+    )
+}
+
+fn pixel_covariance_to_ndc(covariance_px: Mat2, viewport_size_px: Vec2) -> Mat2 {
+    let scale = Vec2::new(
+        2.0 / viewport_size_px.x.max(1.0),
+        2.0 / viewport_size_px.y.max(1.0),
+    );
+    let xx = covariance_px.x_axis.x * scale.x * scale.x;
+    let xy = covariance_px.y_axis.x * scale.x * scale.y;
+    let yy = covariance_px.y_axis.y * scale.y * scale.y;
+    Mat2::from_cols(Vec2::new(xx, xy), Vec2::new(xy, yy))
 }

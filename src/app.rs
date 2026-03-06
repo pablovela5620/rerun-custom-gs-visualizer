@@ -1,9 +1,12 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use glam::{Quat, Vec3};
 use re_log_channel::{LogReceiver, LogSender};
 use re_log_types::{BlueprintActivationCommand, LogMsg};
+use re_renderer::external::wgpu;
 use re_sdk::sink::CallbackSink;
 use re_sdk_types::View as _;
 use re_sdk_types::archetypes::Pinhole;
@@ -19,6 +22,7 @@ use re_sdk_types::components::PinholeProjection;
 use re_sdk_types::components::{Name, Position3D, Vector3D, Visible};
 use re_sdk_types::datatypes::{Bool, EntityPath as BlueprintEntityPath, Uuid as BlueprintUuid};
 use re_viewer::external::{eframe, egui};
+use serde::Serialize;
 
 use crate::camera_preset::CameraPreset;
 use crate::gaussian_archetype::GaussianSplats3D;
@@ -27,8 +31,9 @@ use crate::io::ply::load_gaussian_ply;
 use crate::math::rgb_to_sh_dc;
 use crate::model::{
     APP_ID, COLMAP_CAMERAS_ROOT, COLMAP_POINTS_ENTITY_PATH, DEBUG_ELLIPSOIDS_ENTITY_PATH,
-    GaussianSet, POINTS_FALLBACK_ENTITY_PATH, RECORDING_NAME, RenderControls, RenderMode,
-    SHARED_RENDER_STATE, SPLAT_ENTITY_PATH, SceneSources, WORLD_ROOT,
+    GaussianSet, POINTS_FALLBACK_ENTITY_PATH, RECORDING_NAME, REQUESTED_RENDERER_PREFERENCE,
+    RenderControls, RenderMode, RendererPath, RendererPreference, SHARED_RENDER_STATE,
+    SPLAT_ENTITY_PATH, SceneSources, WORLD_ROOT,
 };
 
 #[derive(Clone, Debug, Parser)]
@@ -48,6 +53,39 @@ pub struct CliArgs {
 
     #[arg(long)]
     pub camera_preset: Option<PathBuf>,
+
+    #[arg(long)]
+    pub wgpu_backend: Option<String>,
+
+    #[arg(long, value_enum, default_value_t = CliRendererPath::Auto)]
+    pub renderer_path: CliRendererPath,
+
+    #[arg(long)]
+    pub benchmark_seconds: Option<f32>,
+
+    #[arg(long, default_value_t = 1.0)]
+    pub benchmark_warmup_seconds: f32,
+
+    #[arg(long)]
+    pub benchmark_json: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, Default, ValueEnum)]
+pub enum CliRendererPath {
+    #[default]
+    Auto,
+    Cpu,
+    Compute,
+}
+
+impl From<CliRendererPath> for RendererPreference {
+    fn from(value: CliRendererPath) -> Self {
+        match value {
+            CliRendererPath::Auto => Self::Auto,
+            CliRendererPath::Cpu => Self::Cpu,
+            CliRendererPath::Compute => Self::Compute,
+        }
+    }
 }
 
 pub struct GsplatApp {
@@ -58,6 +96,87 @@ pub struct GsplatApp {
     colmap: Option<crate::model::ColmapScene>,
     status_line: String,
     last_error: Option<String>,
+    benchmark: Option<BenchmarkRun>,
+}
+
+struct BenchmarkRun {
+    started_at: Instant,
+    warmup_seconds: f32,
+    total_seconds: f32,
+    output_json: Option<PathBuf>,
+    samples: u64,
+    cpu_total_ms_sum: f64,
+    visible_splats_sum: u64,
+    drawn_splats_sum: u64,
+    finished: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct BenchmarkReport {
+    renderer_path: String,
+    capability_tier: String,
+    backend_type: String,
+    storage_buffers_per_shader_stage: u32,
+    samples: u64,
+    sample_duration_seconds: f32,
+    average_cpu_total_ms: f32,
+    average_visible_splats: f32,
+    average_drawn_splats: f32,
+    observed_fps: f32,
+    cpu_submit_fps_estimate: f32,
+}
+
+impl BenchmarkRun {
+    fn new(total_seconds: f32, warmup_seconds: f32, output_json: Option<PathBuf>) -> Self {
+        Self {
+            started_at: Instant::now(),
+            warmup_seconds: warmup_seconds.clamp(0.0, total_seconds.max(0.0)),
+            total_seconds: total_seconds.max(0.1),
+            output_json,
+            samples: 0,
+            cpu_total_ms_sum: 0.0,
+            visible_splats_sum: 0,
+            drawn_splats_sum: 0,
+            finished: false,
+        }
+    }
+
+    fn report(&self, renderer: &crate::model::RendererDiagnostics) -> BenchmarkReport {
+        let sample_duration_seconds = (self.total_seconds - self.warmup_seconds).max(0.001);
+        let average_cpu_total_ms = if self.samples == 0 {
+            0.0
+        } else {
+            (self.cpu_total_ms_sum / self.samples as f64) as f32
+        };
+        let average_visible_splats = if self.samples == 0 {
+            0.0
+        } else {
+            self.visible_splats_sum as f32 / self.samples as f32
+        };
+        let average_drawn_splats = if self.samples == 0 {
+            0.0
+        } else {
+            self.drawn_splats_sum as f32 / self.samples as f32
+        };
+
+        BenchmarkReport {
+            renderer_path: renderer.renderer_path.label().to_owned(),
+            capability_tier: renderer.capability_tier.clone(),
+            backend_type: renderer.backend_type.clone(),
+            storage_buffers_per_shader_stage: renderer.storage_buffers_per_shader_stage,
+            samples: self.samples,
+            sample_duration_seconds,
+            average_cpu_total_ms,
+            average_visible_splats,
+            average_drawn_splats,
+            observed_fps: self.samples as f32 / sample_duration_seconds,
+            cpu_submit_fps_estimate: if average_cpu_total_ms > 0.0 {
+                1000.0 / average_cpu_total_ms
+            } else {
+                0.0
+            },
+        }
+    }
 }
 
 impl GsplatApp {
@@ -98,6 +217,9 @@ impl GsplatApp {
             colmap: None,
             status_line: "No scene loaded yet".to_owned(),
             last_error: None,
+            benchmark: args.benchmark_seconds.map(|seconds| {
+                BenchmarkRun::new(seconds, args.benchmark_warmup_seconds, args.benchmark_json)
+            }),
         };
 
         if let Err(err) = app.reload_from_sources() {
@@ -122,6 +244,58 @@ impl GsplatApp {
         })));
 
         Ok(recording)
+    }
+
+    fn update_benchmark(&mut self, ctx: &egui::Context) {
+        let Some(benchmark) = self.benchmark.as_mut() else {
+            return;
+        };
+
+        if benchmark.finished {
+            return;
+        }
+
+        ctx.request_repaint();
+
+        let elapsed_seconds = benchmark.started_at.elapsed().as_secs_f32();
+        let (stats, renderer) = {
+            let shared = SHARED_RENDER_STATE.lock().unwrap();
+            (shared.stats.clone(), shared.renderer.clone())
+        };
+
+        if elapsed_seconds >= benchmark.warmup_seconds && stats.timings.cpu_total_ms > 0.0 {
+            benchmark.samples += 1;
+            benchmark.cpu_total_ms_sum += f64::from(stats.timings.cpu_total_ms);
+            benchmark.visible_splats_sum += stats.visible_splats as u64;
+            benchmark.drawn_splats_sum += stats.drawn_splats as u64;
+        }
+
+        if elapsed_seconds < benchmark.total_seconds {
+            return;
+        }
+
+        benchmark.finished = true;
+        let report = benchmark.report(&renderer);
+        println!(
+            "BENCHMARK renderer_path={} observed_fps={:.2} cpu_submit_fps={:.2} avg_cpu_ms={:.2} samples={} storage_buffers_per_shader_stage={}",
+            report.renderer_path,
+            report.observed_fps,
+            report.cpu_submit_fps_estimate,
+            report.average_cpu_total_ms,
+            report.samples,
+            report.storage_buffers_per_shader_stage,
+        );
+        if let Some(path) = &benchmark.output_json {
+            if let Err(err) = write_benchmark_report(path, &report) {
+                re_log::error!(
+                    "failed to write benchmark report to {}: {err}",
+                    path.display()
+                );
+            } else {
+                println!("BENCHMARK_JSON {}", path.display());
+            }
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
     fn reload_from_sources(&mut self) -> anyhow::Result<()> {
@@ -167,6 +341,7 @@ impl GsplatApp {
         {
             let mut shared = SHARED_RENDER_STATE.lock().unwrap();
             shared.stats.total_splats = total_splats;
+            shared.scene_generation = shared.scene_generation.wrapping_add(1);
         }
 
         self.status_line = match (&self.sources.ply_path, &self.sources.colmap_path) {
@@ -293,8 +468,14 @@ impl GsplatApp {
     }
 
     fn controls_ui(&mut self, ctx: &egui::Context) {
-        let stats = SHARED_RENDER_STATE.lock().unwrap().stats.clone();
-        let mut controls = SHARED_RENDER_STATE.lock().unwrap().controls.clone();
+        let (stats, renderer_diagnostics, mut controls) = {
+            let shared_state = SHARED_RENDER_STATE.lock().unwrap();
+            (
+                shared_state.stats.clone(),
+                shared_state.renderer.clone(),
+                shared_state.controls.clone(),
+            )
+        };
         let mut relog_needed = false;
 
         egui::SidePanel::left("gsplat_controls")
@@ -315,11 +496,37 @@ impl GsplatApp {
                     "Batch cache hits/misses: {}/{}",
                     stats.cache_hits, stats.cache_misses
                 ));
+                ui.label(format!(
+                    "Renderer path: {}",
+                    renderer_diagnostics.renderer_path.label()
+                ));
+                ui.label(format!(
+                    "Renderer tier/backend: {}/{}",
+                    renderer_diagnostics.capability_tier,
+                    renderer_diagnostics.backend_type
+                ));
+                ui.label(format!(
+                    "Compute storage buffers/stage: {}",
+                    renderer_diagnostics.storage_buffers_per_shader_stage
+                ));
+                if renderer_diagnostics.renderer_path == RendererPath::ComputeProjection {
+                    ui.small(
+                        "Visible/drawn counts are GPU-candidate counts until GPU stats plumbing lands.",
+                    );
+                }
 
                 ui.separator();
                 ui.label("Frame timings (CPU submit)");
                 ui.label(format!("Query/decode: {:.2} ms", stats.timings.query_ms));
-                ui.label(format!("Project/cull: {:.2} ms", stats.timings.project_ms));
+                ui.label(format!(
+                    "{}: {:.2} ms",
+                    if renderer_diagnostics.renderer_path == RendererPath::ComputeProjection {
+                        "Candidate pass"
+                    } else {
+                        "Project/cull"
+                    },
+                    stats.timings.project_ms
+                ));
                 ui.label(format!("SH shading: {:.2} ms", stats.timings.sh_ms));
                 ui.label(format!("Sort/select: {:.2} ms", stats.timings.sort_ms));
                 ui.label(format!("GPU upload: {:.2} ms", stats.timings.upload_ms));
@@ -328,6 +535,12 @@ impl GsplatApp {
                     stats.timings.draw_submit_ms
                 ));
                 ui.label(format!("CPU total: {:.2} ms", stats.timings.cpu_total_ms));
+                if stats.timings.cpu_total_ms > 0.0 {
+                    ui.label(format!(
+                        "Approx FPS: {:.1}",
+                        1000.0 / stats.timings.cpu_total_ms.max(0.001)
+                    ));
+                }
 
                 ui.separator();
                 ui.label("Sources");
@@ -429,6 +642,7 @@ impl eframe::App for GsplatApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.controls_ui(ctx);
         eframe::App::update(&mut self.viewer, ctx, frame);
+        self.update_benchmark(ctx);
     }
 }
 
@@ -633,6 +847,8 @@ pub fn launch_app(
     main_thread_token: re_viewer::MainThreadToken,
     args: CliArgs,
 ) -> anyhow::Result<()> {
+    *REQUESTED_RENDERER_PREFERENCE.lock().unwrap() = args.renderer_path.into();
+
     let startup_options = re_viewer::StartupOptions {
         persist_state: false,
         ..Default::default()
@@ -640,10 +856,15 @@ pub fn launch_app(
     let app_env = re_viewer::AppEnvironment::Custom(RECORDING_NAME.to_owned());
     let (tx, rx) = make_startup_receiver();
     let recording = GsplatApp::setup_recording(tx)?;
+    let force_backend = args.wgpu_backend.clone();
+    let native_options = native_options(force_backend.as_deref(), args.benchmark_seconds.is_some());
 
-    re_viewer::run_native_app(
-        main_thread_token,
+    eframe::run_native(
+        "Rerun Viewer",
+        native_options,
         Box::new(move |cc| {
+            re_viewer::customize_eframe_and_setup_renderer(cc)?;
+
             let mut viewer = re_viewer::App::new(
                 main_thread_token,
                 re_viewer::build_info(),
@@ -667,7 +888,119 @@ pub fn launch_app(
             let app = GsplatApp::new(viewer, recording.clone(), rx, args.clone())?;
             Ok(Box::new(app))
         }),
-        None,
     )
     .map_err(|err| anyhow::anyhow!(err))
+}
+
+fn native_options(force_backend: Option<&str>, benchmark_mode: bool) -> eframe::NativeOptions {
+    let mut native_options = re_viewer::native::eframe_options(force_backend);
+    native_options.wgpu_options = high_perf_wgpu_options(force_backend, benchmark_mode);
+    if benchmark_mode {
+        native_options.vsync = false;
+    }
+    native_options
+}
+
+fn high_perf_wgpu_options(
+    force_backend: Option<&str>,
+    benchmark_mode: bool,
+) -> eframe::egui_wgpu::WgpuConfiguration {
+    let instance_descriptor = re_renderer::device_caps::instance_descriptor(force_backend);
+    let backends = instance_descriptor.backends;
+
+    eframe::egui_wgpu::WgpuConfiguration {
+        present_mode: if benchmark_mode {
+            wgpu::PresentMode::AutoNoVsync
+        } else {
+            wgpu::PresentMode::AutoVsync
+        },
+        desired_maximum_frame_latency: benchmark_mode.then_some(2),
+        on_surface_error: std::sync::Arc::new(|err| {
+            if err == wgpu::SurfaceError::Outdated && !cfg!(target_os = "windows") {
+                eframe::egui_wgpu::SurfaceErrorAction::RecreateSurface
+            } else {
+                eframe::egui_wgpu::SurfaceErrorAction::SkipFrame
+            }
+        }),
+        wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(
+            eframe::egui_wgpu::WgpuSetupCreateNew {
+                instance_descriptor,
+                native_adapter_selector: Some(Arc::new(move |adapters, surface| {
+                    re_renderer::device_caps::select_adapter(adapters, backends, surface)
+                })),
+                device_descriptor: Arc::new(|adapter| {
+                    let info = adapter.get_info();
+                    re_log::info!(
+                        "Requesting high-performance device for adapter {} ({:?})",
+                        info.name,
+                        info.backend
+                    );
+                    wgpu::DeviceDescriptor {
+                        label: Some("gsplat-rerun device"),
+                        required_features: adapter
+                            .features()
+                            .difference(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS),
+                        required_limits: adapter.limits(),
+                        memory_hints: wgpu::MemoryHints::MemoryUsage,
+                        trace: wgpu::Trace::Off,
+                        experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
+                    }
+                }),
+                ..Default::default()
+            },
+        ),
+    }
+}
+
+fn write_benchmark_report(path: &Path, report: &BenchmarkReport) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(report)?;
+    std::fs::write(path, json)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BenchmarkRun, high_perf_wgpu_options, native_options};
+    use crate::model::{RendererDiagnostics, RendererPath};
+
+    #[test]
+    fn benchmark_report_computes_observed_and_cpu_submit_fps() {
+        let mut benchmark = BenchmarkRun::new(6.0, 1.0, None);
+        benchmark.samples = 300;
+        benchmark.cpu_total_ms_sum = 600.0;
+        benchmark.visible_splats_sum = 90_000;
+        benchmark.drawn_splats_sum = 60_000;
+
+        let report = benchmark.report(&RendererDiagnostics {
+            renderer_path: RendererPath::ComputeProjection,
+            capability_tier: "full_webgpu_support".to_owned(),
+            backend_type: "WgpuCore".to_owned(),
+            storage_buffers_per_shader_stage: 1_048_576,
+        });
+
+        assert_eq!(report.renderer_path, "compute");
+        assert_eq!(report.samples, 300);
+        assert!((report.sample_duration_seconds - 5.0).abs() < 1e-6);
+        assert!((report.average_cpu_total_ms - 2.0).abs() < 1e-6);
+        assert!((report.average_visible_splats - 300.0).abs() < 1e-6);
+        assert!((report.average_drawn_splats - 200.0).abs() < 1e-6);
+        assert!((report.observed_fps - 60.0).abs() < 1e-6);
+        assert!((report.cpu_submit_fps_estimate - 500.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn benchmark_mode_disables_vsync_and_requests_no_vsync_present_mode() {
+        let native_options = native_options(Some("vulkan"), true);
+        let wgpu_options = high_perf_wgpu_options(Some("vulkan"), true);
+
+        assert!(!native_options.vsync);
+        assert_eq!(
+            wgpu_options.present_mode,
+            super::wgpu::PresentMode::AutoNoVsync
+        );
+        assert_eq!(wgpu_options.desired_maximum_frame_latency, Some(2));
+    }
 }

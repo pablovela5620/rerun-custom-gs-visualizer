@@ -72,19 +72,37 @@
     - but not enough for Brush-like dense-scene performance on its own
 
 - Milestone P2: move per-frame prep to GPU while keeping the current draw model
-  - Keep the existing custom Rerun renderer integration and final draw pass.
-  - Replace CPU projection/cull/SH with a compute pass that writes projected splats into storage buffers.
-  - GPU outputs should include:
-    - projected center
-    - conic / inverse covariance
-    - depth
-    - shaded color
-    - opacity
-    - visibility flag
-  - Add GPU compaction of visible splats.
-  - Add GPU global depth ordering for the visible list.
-  - Feed the compacted/sorted result into the existing instanced-quad render pass.
-  - This is the smallest major architectural change that should materially improve FPS while preserving the current renderer shape.
+  - In progress:
+    - Keep the existing custom Rerun renderer integration and final draw pass.
+    - CPU now builds only a sorted depth-ordered candidate list from cached world-space gaussian data when compute projection is enabled.
+    - The renderer now caches raw gaussian attribute buffers on the GPU and dispatches a compute shader to do:
+      - projection
+      - covariance projection / inverse conic generation
+      - SH shading
+      - ordered visibility compaction via prefix-sum
+      - final instance buffer writes
+    - The draw pass now consumes the compute-written compact instance buffer via indirect draw.
+  - Still missing for full P2:
+    - GPU-side ordering
+    - removal of the remaining CPU depth-sort path
+    - exact visible/drawn stats surfaced from GPU output rather than CPU candidates
+  - Current caveat:
+    - some EGL/GLES backends expose `max_storage_buffers_per_shader_stage == 0`, which makes the compute bind-group layout invalid.
+    - the renderer now detects that limit at startup and falls back to the CPU projection path instead of failing.
+    - the exact user-reported failure mode was reproduced with `pixi run view-ply -- /mnt/8tb/.my_data/.4d-splats/exoego/2024-09-26_rp_lay_bed_frog_spread/exports/splat/splat.ply` and the fallback now keeps that command alive successfully.
+    - on compute-capable backends the CPU no longer does the exact projected-radius visibility pass; it now does a cheaper depth-sorted candidate pass and lets the compute shader own the exact projected cull.
+    - the new ordered compaction pass is implemented and covered by Rust-side resource/dispatch tests, but it still needs runtime validation on a backend with real compute storage-buffer support.
+  - Small follow-up now implemented:
+    - The CPU fallback path now uses Brush-style pixel-space covariance projection, blur regularization, opacity-dependent footprint sizing, and then converts that footprint back into the existing NDC quad renderer inputs.
+    - The side panel now shows an approximate FPS derived from the full CPU submit time so timing changes are easier to judge quickly.
+  - Latest follow-up now implemented:
+    - The compute shader now uses the same Brush-style pixel-space covariance / blur / extent math as the CPU fallback path instead of the older NDC-radius approximation.
+    - The compute path now uses effective opacity for culling/footprint sizing but keeps base opacity for the final blend payload, matching the CPU path and avoiding a double-application bug.
+    - The CPU visible-candidate rebuild and final capped depth sort now use Rayon for large splat sets, which should lower the moving-camera CPU bottleneck on compute-capable machines without complicating the architecture.
+    - Compute mode no longer relies on CPU depth sorting:
+      - CPU now only builds an unsorted candidate list.
+      - GPU compacts visible splats, runs a Brush-style radix argsort over depth keys, and reorders the final instance buffer before draw.
+    - Added parser coverage for `gaussian_project.wgsl` and the new `gaussian_sort.wgsl` so compute-shader syntax is validated even on fallback-only CI machines.
 
 - Milestone P3: Brush-style tiled visibility/raster path if P2 is still insufficient
   - Port the Brush-style tile/intersection pipeline as a custom renderer path on top of Rerun:
@@ -136,12 +154,27 @@
 ## Current status
 
 - The default example tasks for this viewer used to run debug builds, which made FPS comparisons misleading. The example tasks now run release builds for realistic viewer performance checks.
+- The viewer no longer requests Rerun's downlevel WebGL-style device limits. That was the hidden reason compute mode stayed disabled even on the RTX 5090.
+  - `re_viewer` defaults to `DeviceCaps::limits()`, which intentionally start from `wgpu::Limits::downlevel_webgl2_defaults()`.
+  - This app now overrides the eframe/wgpu setup and requests a high-performance device using the selected adapter's real limits/features, similar to Brush's viewer setup.
+- The app now has a built-in benchmark mode:
+  - `--benchmark-seconds`
+  - `--benchmark-warmup-seconds`
+  - `--benchmark-json`
+  - benchmark mode also disables vsync/present-rate capping so reported FPS reflects renderer throughput rather than monitor refresh.
+- The new stable performance reference is the checked-in chair export:
+  - `pixi run bench-reference`
+  - generic benchmarking still exists via `pixi run bench-ply -- /absolute/path/to/file.ply`
 - The first low-risk performance pass is now implemented:
   - the visualizer caches prepared splats per entity when the camera is unchanged
   - SH tensors are no longer copied into a fresh `Vec<f32>` every frame
   - the renderer reuses GPU buffers and updates them with `queue.write_buffer`
   - the UI now shows CPU timing breakdowns plus prepared-batch cache hit/miss counts
 - `pixi run test`, `pixi run clippy`, `xvfb-run -a timeout 120s pixi run example-splat`, and `xvfb-run -a timeout 20s pixi run example-chair` all completed successfully after these changes. The two viewer launch commands timed out only because the app stayed open for the full timeout window.
+- After the compute-path prototype landed, `pixi run view-ply -- /mnt/8tb/.my_data/.4d-splats/exoego/2024-09-26_rp_lay_bed_frog_spread/exports/splat/splat.ply` initially failed on a zero-storage-buffer backend with `TooManyBindings(... StorageBuffers ... limit: 0, count: 7)`.
+- The renderer now detects that backend limit and downgrades to CPU projection automatically. Both of these commands now stay alive for the full timeout window under `xvfb`:
+  - `pixi run view-ply -- /mnt/8tb/.my_data/.4d-splats/exoego/2024-09-26_rp_lay_bed_frog_spread/exports/splat/splat.ply`
+  - `pixi run view-ply-brush -- /mnt/8tb/.my_data/.4d-splats/exoego/2024-09-26_rp_lay_bed_frog_spread/exports/splat/splat.ply`
 - The renderer color-channel bug is fixed. The custom splat renderer now shows plausible base colors.
 - Brush is vendored under `third_party/brush` and can be launched through pixi/Cargo with:
   - `pixi run brush-build`
@@ -160,6 +193,118 @@
 - There is still a visible dense-scene appearance gap versus Brush on the chair export. The remaining difference now appears to be in the projection/rasterization path rather than PLY decode or SH basis order.
 - For the smaller `brush_mask_example_50steps.ply` asset, the new shared-preset captures show that the startup pose is now aligned closely enough that remaining disagreement is mostly scene background/UI differences and render-path tuning.
 - For `brush_chair_30000steps.ply`, the shared-preset captures also line up in pose; the remaining mismatch is now concentrated in tone/projection/rasterization details.
+
+## Runtime findings from real PLY verification
+
+- The generic pixi tasks now work for arbitrary local assets:
+  - `pixi run view-ply -- /absolute/path/to/file.ply`
+  - `pixi run view-ply-brush -- /absolute/path/to/file.ply`
+  - `pixi run bench-ply -- /absolute/path/to/file.ply`
+- The exact user path that exposed the failure was:
+  - `/mnt/8tb/.my_data/.4d-splats/exoego/2024-09-26_rp_lay_bed_frog_spread/exports/splat/splat.ply`
+- The failure was not a PLY parsing bug. It was a backend capability mismatch:
+  - the active `wgpu` backend reported `max_storage_buffers_per_shader_stage == 0`
+  - the current compute path needs 8 storage buffers in the projection stage
+  - that caused a startup validation error before the viewer could render
+- The renderer now handles that case correctly:
+  - detect the limit during renderer initialization
+  - disable the compute-prep path when the limit is too low
+  - fall back to the CPU projection path instead of crashing
+- This machine does have a working compute path on the RTX 5090 when the viewer requests a real high-performance device:
+  - `pixi run bench-reference` now reports `renderer_path=compute`
+  - `storage_buffers_per_shader_stage=1048576`
+  - the checked-in chair reference now measures about `87.8 observed FPS` / `109.4 CPU-submit FPS estimate`
+  - the included mask example measures about `298.6 observed FPS` / `468.3 CPU-submit FPS estimate`
+  - the heavier external `splat.ply` path still measures about `66.0 observed FPS` / `77.0 CPU-submit FPS estimate`
+- The fallback path still matters for compatibility and parity on constrained backends. Matching Brush's footprint math there was still the right work.
+- While tightening parity, we found a real opacity bug:
+  - the CPU path had been multiplying `opacity_scale` during batch prep and then again in the fragment shader
+  - that is now fixed by using effective opacity only for visibility/footprint logic and keeping base opacity in the per-instance payload
+- The compute renderer now has the right high-level shape:
+  - candidate build on CPU
+  - exact projected cull on GPU
+  - prefix-sum compaction on GPU
+  - global depth sort on GPU
+  - final instance reorder on GPU
+- This means the product now has two real runtime modes:
+  - compute mode on capable Vulkan/Metal/DX12-class backends
+  - CPU fallback mode on constrained EGL/GLES-class backends
+- Practical implication:
+  - more GPU-compute work is still the right direction for high-end backends
+  - but we can no longer treat the compute path as universally available
+  - backend capability detection and observability are now first-class requirements
+- Minimal observability is now in the app side panel:
+  - renderer path: `compute` vs `cpu-fallback`
+  - renderer tier/backend type from Rerun device caps
+  - `max_storage_buffers_per_shader_stage`
+  - a note that visible/drawn counts are candidate counts in compute mode until GPU stats plumbing lands
+
+## Recommended next step
+
+1. Use `pixi run bench-reference` as the one true perf target and profile the chair scene.
+   - The chair benchmark is now the stable reference asset for performance work.
+   - Every performance change should re-run that task and compare `.artifacts/bench/chair_reference.json`.
+2. Tune and trim the GPU path using the chair benchmark.
+   - The current stable chair reference is about `9.1 ms` CPU submit time for about `154k` visible/drawn splats.
+   - The next likely costs are:
+     - CPU candidate generation in `src/gaussian_visualizer.rs`
+     - per-frame dispatch/bind-group churn in the GPU sort path
+     - quad-based overdraw limits in dense views
+3. Keep parity checks against Brush active while tuning.
+   - The CPU fallback and compute projection now share the same Brush-style footprint math.
+   - If parity still lags after the new GPU ordering path, the next likely gap is ordering/blending behavior or exact per-pass staging rather than SH decode or footprint sizing.
+4. Keep the CPU fallback healthy, but do not treat it as the main performance path.
+   - It is the compatibility path.
+   - The main FPS gains should still target the compute-enabled renderer path.
+
+The most important conclusion from the latest runs is that the architecture is now in the right shape: ordered GPU compaction is in place, and the next bottleneck is the remaining CPU ordering plus any parity gaps in the projection math.
+
+## Render regression findings
+
+- We captured the shared `chair_example.json` preset across three viewers:
+  - Brush
+  - Rerun CPU projection
+  - Rerun compute projection
+- The broken render was not a loader or camera-preset issue.
+- The regression came from the first GPU compaction/sort integration.
+  - Brush was correct.
+  - Rerun compute with GPU compaction/sort collapsed the chair into a tiny incorrect cluster.
+  - Rerun CPU projection remained visually correct.
+- We rolled the compute path back to the smallest trustworthy version:
+  - CPU still builds and depth-sorts the candidate list.
+  - GPU compute now only projects/culls/shades and writes directly into the final instance buffer.
+  - No GPU prefix-sum compaction.
+  - No GPU radix sort.
+  - No indirect draw path.
+- After that rollback, the current shared-preset captures show:
+  - Rerun CPU is visually correct for the chair scene.
+  - Rerun compute is visually close to Rerun CPU again.
+  - The remaining disagreement versus Brush is now mostly background/tone/blending rather than gross geometry failure.
+- We added an explicit renderer mode switch:
+  - `--renderer-path auto`
+  - `--renderer-path cpu`
+  - `--renderer-path compute`
+- We also added a reproducible comparison task:
+  - `pixi run compare-chair`
+  - outputs under `.artifacts/render_compare/`
+
+## Practical conclusion
+
+- The current stable architecture is:
+  - CPU world-space cache and CPU depth ordering
+  - GPU compute projection on capable backends
+  - CPU fallback on constrained backends
+- This is simpler, correct, and fast enough to keep iterating from.
+- The earlier attempt to move compaction/sort to GPU was too much change at once for the current parity bar.
+
+## Next step
+
+1. Keep `pixi run compare-chair` as the image-regression gate.
+2. Keep `pixi run bench-reference` as the performance gate.
+3. Only reintroduce GPU compaction in a narrow incremental step:
+   - first compact without changing ordering
+   - compare against Brush and CPU mode
+   - only then consider GPU ordering/binning again
 
 ## SH shading learnings
 
@@ -199,6 +344,14 @@
 - Keep as much as possible under pixi/Cargo and checked-in lockfiles.
 - Use Brush as the math/reference implementation, not as our renderer integration.
 - Prefer the smallest correct change set that preserves the current custom visualizer + custom renderer structure.
+- Add macOS support later as a separate portability task:
+  - extend `pixi.toml` beyond `linux-64`
+  - gate Linux-specific native deps
+  - verify `pixi run view-ply` on Apple Silicon / Metal
 - The vendored Brush patch for extensionless Nerfstudio frame paths should be preserved until it is upstreamed or replaced.
 - For dense high-quality exports, the next matching work should focus on the projected covariance/radius path, opacity tuning, exact camera bridge behavior, and moving per-frame prep to GPU, not on SH decode.
 - For dense high-quality exports, the next performance step is still GPU compute for projection/culling/SH/compaction. The current P1 work removes obvious CPU waste, but the chair scene is still fundamentally too heavy for a CPU-prep pipeline.
+- The next clean step from here is:
+  - port the same Brush-style pixel-space covariance / blur / extent math into `shader/gaussian_project.wgsl`
+  - validate compute mode on a backend where the app reports `Renderer path: compute`
+  - then move the remaining depth ordering off CPU

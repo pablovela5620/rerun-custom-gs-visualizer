@@ -23,11 +23,26 @@ cmd = "cargo run --"
 [tasks.run-release]
 cmd = "cargo run --release --"
 
+[tasks.view-ply]
+cmd = "scripts/view-ply.sh"
+
+[tasks.bench-ply]
+cmd = "scripts/bench-ply.sh"
+
 [tasks.example-splat]
-cmd = "cargo run --release -- --ply examples/brush_mask_example_50steps.ply --camera-preset camera_presets/mask_example.json"
+cmd = "cargo run --release -- --ply examples/brush_mask_example_50steps.ply --camera-preset camera_presets/mask_example.json --wgpu-backend vulkan"
+
+[tasks.bench-example-splat]
+cmd = "cargo run --release -- --ply examples/brush_mask_example_50steps.ply --camera-preset camera_presets/mask_example.json --wgpu-backend vulkan --benchmark-seconds 6 --benchmark-warmup-seconds 1 --benchmark-json .artifacts/bench/example_splat.json"
 
 [tasks.example-chair]
-cmd = "cargo run --release -- --ply examples/brush_chair_30000steps.ply --camera-preset camera_presets/chair_example.json"
+cmd = "cargo run --release -- --ply examples/brush_chair_30000steps.ply --camera-preset camera_presets/chair_example.json --wgpu-backend vulkan"
+
+[tasks.bench-reference]
+cmd = "cargo run --release -- --ply examples/brush_chair_30000steps.ply --camera-preset camera_presets/chair_example.json --wgpu-backend vulkan --benchmark-seconds 6 --benchmark-warmup-seconds 1 --benchmark-json .artifacts/bench/chair_reference.json"
+
+[tasks.bench-example-chair]
+cmd = "cargo run --release -- --ply examples/brush_chair_30000steps.ply --camera-preset camera_presets/chair_example.json --wgpu-backend vulkan --benchmark-seconds 6 --benchmark-warmup-seconds 1 --benchmark-json .artifacts/bench/example_chair.json"
 
 [tasks.brush-build]
 cmd = "cargo build --manifest-path third_party/brush/Cargo.toml --locked --release -p brush-app --bin brush"
@@ -38,8 +53,14 @@ cmd = "cargo run --manifest-path third_party/brush/Cargo.toml --locked --release
 [tasks.example-splat-brush]
 cmd = "cargo run --manifest-path third_party/brush/Cargo.toml --locked --release -p brush-app --bin brush -- --with-viewer --camera-preset camera_presets/mask_example.json examples/brush_mask_example_50steps.ply"
 
+[tasks.view-ply-brush]
+cmd = "scripts/view-ply-brush.sh"
+
 [tasks.example-chair-brush]
 cmd = "cargo run --manifest-path third_party/brush/Cargo.toml --locked --release -p brush-app --bin brush -- --with-viewer --camera-preset camera_presets/chair_example.json examples/brush_chair_30000steps.ply"
+
+[tasks.compare-chair]
+cmd = "scripts/compare-chair.sh"
 
 [tasks.test]
 cmd = "cargo test"

@@ -1,7 +1,9 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Instant;
 
 use glam::{Quat, Vec2, Vec3};
+use rayon::prelude::*;
 use re_sdk_types::blueprint::archetypes::EyeControls3D;
 use re_sdk_types::components::{Position3D, Vector3D};
 use re_view::{DataResultQuery as _, VisualizerInstructionQueryResults};
@@ -16,53 +18,38 @@ use rerun::Archetype as _;
 
 use crate::gaussian_archetype::GaussianSplats3D;
 use crate::gaussian_renderer::GaussianDrawData;
-use crate::math::{
-    build_prepared_splat, evaluate_sh_rgb, make_camera_approximation, normalize_quat_or_identity,
-    project_gaussian_to_ndc, sh_degree_from_coeffs,
-};
+use crate::math::{make_camera_approximation, normalize_quat_or_identity, sh_degree_from_coeffs};
 use crate::model::{
-    CameraApproximation, FrameTimingStats, PreparedSplat, RenderMode, SHARED_RENDER_STATE,
+    CameraApproximation, FrameTimingStats, RenderGaussianCloud, RenderMode, RenderShCoefficients,
+    SHARED_RENDER_STATE, SortedSplatIndex,
 };
+
+const PARALLEL_SPLAT_THRESHOLD: usize = 16_384;
 
 #[derive(Default)]
 pub struct GaussianSplatVisualizer {
-    batch_cache: HashMap<String, CachedPreparedBatch>,
-}
-
-#[derive(Clone)]
-struct ShCoefficientTensor {
-    coeffs_per_channel: usize,
-    coefficients: re_sdk_types::datatypes::TensorBuffer,
-}
-
-impl ShCoefficientTensor {
-    fn color_for_splat(&self, splat_index: usize, view_direction: Vec3) -> Option<[f32; 3]> {
-        let base = splat_index
-            .checked_mul(self.coeffs_per_channel)?
-            .checked_mul(3)?;
-        let end = base.checked_add(self.coeffs_per_channel * 3)?;
-        let re_sdk_types::datatypes::TensorBuffer::F32(coefficients) = &self.coefficients else {
-            return None;
-        };
-        evaluate_sh_rgb(
-            coefficients.as_ref().get(base..end)?,
-            self.coeffs_per_channel,
-            view_direction,
-        )
-    }
+    batch_cache: HashMap<String, CachedBatch>,
 }
 
 #[derive(Default)]
-struct CachedPreparedBatch {
-    signature: Option<PreparedBatchSignature>,
-    prepared: Vec<PreparedSplat>,
+struct CachedBatch {
+    data_signature: Option<CloudDataSignature>,
+    frame_signature: Option<VisibilitySignature>,
+    cloud: Option<Arc<RenderGaussianCloud>>,
+    visible_indices: Vec<SortedSplatIndex>,
+    visible_before_cap: usize,
+    farthest_depth: f32,
 }
 
 #[derive(Clone, PartialEq, Eq)]
-struct PreparedBatchSignature {
+struct CloudDataSignature {
     expected_splats: usize,
     sh_coeffs_per_channel: Option<usize>,
     transform_bits: [u32; 12],
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct VisibilitySignature {
     camera: CameraSignature,
     controls: ControlsSignature,
 }
@@ -82,18 +69,23 @@ struct ControlsSignature {
     sigma_coverage_bits: u32,
 }
 
-impl PreparedBatchSignature {
+impl CloudDataSignature {
     fn new(
         expected_splats: usize,
-        sh_coefficients: Option<&ShCoefficientTensor>,
+        sh_coefficients: Option<&RenderShCoefficients>,
         transform: &glam::Affine3A,
-        camera: &CameraApproximation,
-        controls: &crate::model::RenderControls,
     ) -> Self {
         Self {
             expected_splats,
             sh_coeffs_per_channel: sh_coefficients.map(|coeffs| coeffs.coeffs_per_channel),
             transform_bits: transform.to_cols_array().map(f32::to_bits),
+        }
+    }
+}
+
+impl VisibilitySignature {
+    fn new(camera: &CameraApproximation, controls: &crate::model::RenderControls) -> Self {
+        Self {
             camera: CameraSignature::from_camera(camera),
             controls: ControlsSignature {
                 max_splats_rendered: controls.max_splats_rendered,
@@ -137,7 +129,11 @@ impl VisualizerSystem for GaussianSplatVisualizer {
     ) -> Result<VisualizerExecutionOutput, ViewSystemExecutionError> {
         let frame_start = Instant::now();
         let shared = SHARED_RENDER_STATE.clone();
-        let controls = shared.lock().unwrap().controls.clone();
+        let (controls, scene_generation) = {
+            let shared_state = shared.lock().unwrap();
+            (shared_state.controls.clone(), shared_state.scene_generation)
+        };
+
         if controls.render_mode != RenderMode::Splat {
             let mut shared_state = shared.lock().unwrap();
             shared_state.stats.visible_splats = 0;
@@ -151,6 +147,7 @@ impl VisualizerSystem for GaussianSplatVisualizer {
         let mut output = VisualizerExecutionOutput::default();
         let transforms = context_systems.get::<TransformTreeContext>(&output)?;
         let mut draw_data = GaussianDrawData::new(ctx.render_ctx());
+        let use_gpu_projection = draw_data.uses_compute_projection(ctx.render_ctx());
         let mut visible_splats = 0usize;
         let mut drawn_splats = 0usize;
         let mut cache_hits = 0usize;
@@ -211,44 +208,61 @@ impl VisualizerSystem for GaussianSplatVisualizer {
                         .as_affine3a()
                 })
                 .unwrap_or(glam::Affine3A::IDENTITY);
-            let batch_label = format!("gaussian_splats::{}", ent_path);
-            let signature = PreparedBatchSignature::new(
-                expected_splats,
-                sh_coefficients.as_ref(),
-                &transform,
-                &camera,
-                &controls,
-            );
+
+            let batch_label = format!("gaussian_splats::{ent_path}::scene{scene_generation}");
+            let data_signature =
+                CloudDataSignature::new(expected_splats, sh_coefficients.as_ref(), &transform);
+            let visibility_signature = VisibilitySignature::new(&camera, &controls);
             timings.query_ms += query_start.elapsed().as_secs_f32() * 1000.0;
 
             let cache_entry = self.batch_cache.entry(batch_label.clone()).or_default();
-            if cache_entry.signature.as_ref() == Some(&signature) {
-                cache_hits += 1;
-            } else {
-                cache_misses += 1;
-                cache_entry.signature = Some(signature);
-                rebuild_prepared_batch(
-                    &mut cache_entry.prepared,
+            if cache_entry.data_signature.as_ref() != Some(&data_signature) {
+                let decode_start = Instant::now();
+                cache_entry.cloud = Some(Arc::new(build_render_cloud(
                     centers.slice::<[f32; 3]>(),
                     quaternions.slice::<[f32; 4]>(),
                     scales.slice::<[f32; 3]>(),
                     opacities.slice::<f32>(),
                     colors.slice::<u32>(),
-                    &camera,
                     transform,
-                    &controls,
-                    sh_coefficients.as_ref(),
-                    &mut timings,
-                );
+                    sh_coefficients,
+                )));
+                cache_entry.data_signature = Some(data_signature);
+                cache_entry.frame_signature = None;
+                timings.query_ms += decode_start.elapsed().as_secs_f32() * 1000.0;
             }
 
-            visible_splats += cache_entry.prepared.len();
-            drawn_splats += cache_entry.prepared.len();
+            let Some(cloud) = cache_entry.cloud.as_ref() else {
+                continue;
+            };
+
+            if cache_entry.frame_signature.as_ref() == Some(&visibility_signature) {
+                cache_hits += 1;
+            } else {
+                cache_misses += 1;
+                let (visible_before_cap, farthest_depth) = rebuild_visible_indices(
+                    &mut cache_entry.visible_indices,
+                    cloud,
+                    &camera,
+                    &controls,
+                    use_gpu_projection,
+                    &mut timings,
+                );
+                cache_entry.visible_before_cap = visible_before_cap;
+                cache_entry.farthest_depth = farthest_depth;
+                cache_entry.frame_signature = Some(visibility_signature);
+            }
+
+            visible_splats += cache_entry.visible_before_cap;
+            drawn_splats += cache_entry.visible_indices.len();
             timings.upload_ms += draw_data.add_batch(
                 ctx.render_ctx(),
                 &batch_label,
                 &controls,
-                &cache_entry.prepared,
+                cloud,
+                &camera,
+                &cache_entry.visible_indices,
+                cache_entry.farthest_depth,
             );
             active_batches.push(batch_label);
         }
@@ -272,19 +286,16 @@ impl VisualizerSystem for GaussianSplatVisualizer {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn rebuild_prepared_batch<'a, Idx, ICenters, IQuaternions, IScales, IOpacities, IColors>(
-    prepared: &mut Vec<PreparedSplat>,
+fn build_render_cloud<'a, Idx, ICenters, IQuaternions, IScales, IOpacities, IColors>(
     centers: ICenters,
     quaternions: IQuaternions,
     scales: IScales,
     opacities: IOpacities,
     colors: IColors,
-    camera: &CameraApproximation,
     transform: glam::Affine3A,
-    controls: &crate::model::RenderControls,
-    sh_coefficients: Option<&ShCoefficientTensor>,
-    timings: &mut FrameTimingStats,
-) where
+    sh_coefficients: Option<RenderShCoefficients>,
+) -> RenderGaussianCloud
+where
     Idx: Ord,
     ICenters: IntoIterator<Item = (Idx, &'a [[f32; 3]])>,
     IQuaternions: IntoIterator<Item = (Idx, &'a [[f32; 4]])>,
@@ -292,11 +303,11 @@ fn rebuild_prepared_batch<'a, Idx, ICenters, IQuaternions, IScales, IOpacities, 
     IOpacities: IntoIterator<Item = (Idx, &'a [f32])>,
     IColors: IntoIterator<Item = (Idx, &'a [u32])>,
 {
-    prepared.clear();
-
-    let project_start = Instant::now();
-    let mut sh_ms = 0.0;
-    let mut global_splat_offset = 0usize;
+    let mut means_world = Vec::new();
+    let mut quats_world = Vec::new();
+    let mut scales_world = Vec::new();
+    let mut opacities_world = Vec::new();
+    let mut colors_world = Vec::new();
 
     for (_index, centers, quats, scales, opacities, colors) in
         re_query::range_zip_1x4(centers, quaternions, scales, opacities, colors)
@@ -313,78 +324,224 @@ fn rebuild_prepared_batch<'a, Idx, ICenters, IQuaternions, IScales, IOpacities, 
             .min(opacities.len())
             .min(colors.len());
 
+        means_world.reserve(count);
+        quats_world.reserve(count);
+        scales_world.reserve(count);
+        opacities_world.reserve(count);
+        colors_world.reserve(count);
+
         for row_index in 0..count {
-            let mean_world = transform.transform_point3(Vec3::from_array(centers[row_index]));
-            let quat = normalize_quat_or_identity(Quat::from_xyzw(
+            means_world.push(transform.transform_point3(Vec3::from_array(centers[row_index])));
+            quats_world.push(normalize_quat_or_identity(Quat::from_xyzw(
                 quats[row_index][0],
                 quats[row_index][1],
                 quats[row_index][2],
                 quats[row_index][3],
-            ));
-            let scale = Vec3::from_array(scales[row_index]).max(Vec3::splat(1e-4));
-            let opacity = opacities[row_index].clamp(0.0, 1.0) * controls.opacity_scale;
-            if opacity <= 0.0 {
-                continue;
-            }
-
-            if let Some(projected) = project_gaussian_to_ndc(
-                camera,
-                mean_world,
-                quat,
-                scale,
-                controls.min_radius_px,
-                controls.sigma_coverage,
-            ) {
-                let splat_index = global_splat_offset + row_index;
-                let sh_start = Instant::now();
-                let color_rgb = sh_coefficients
-                    .and_then(|sh_coefficients| {
-                        sh_coefficients
-                            .color_for_splat(splat_index, mean_world - camera.world_position)
-                    })
-                    .unwrap_or_else(|| rerun_color_to_rgb(colors[row_index]));
-                sh_ms += sh_start.elapsed().as_secs_f32() * 1000.0;
-
-                prepared.push(build_prepared_splat(
-                    projected,
-                    color_rgb,
-                    opacity.clamp(0.0, 1.0),
-                ));
-            }
+            )));
+            scales_world.push(Vec3::from_array(scales[row_index]).max(Vec3::splat(1e-4)));
+            opacities_world.push(opacities[row_index].clamp(0.0, 1.0));
+            colors_world.push(rerun_color_to_rgb(colors[row_index]));
         }
-
-        global_splat_offset += count;
     }
-    timings.project_ms += (project_start.elapsed().as_secs_f32() * 1000.0 - sh_ms).max(0.0);
-    timings.sh_ms += sh_ms;
 
-    let sort_start = Instant::now();
-    retain_nearest_sorted(prepared, controls.max_splats_rendered);
-    timings.sort_ms += sort_start.elapsed().as_secs_f32() * 1000.0;
+    RenderGaussianCloud {
+        means_world: Arc::from(means_world),
+        quats: Arc::from(quats_world),
+        scales: Arc::from(scales_world),
+        opacities: Arc::from(opacities_world),
+        colors_dc: Arc::from(colors_world),
+        sh_coeffs: sh_coefficients,
+    }
 }
 
-fn retain_nearest_sorted(prepared: &mut Vec<PreparedSplat>, max_splats: usize) {
+fn rebuild_visible_indices(
+    visible_indices: &mut Vec<SortedSplatIndex>,
+    cloud: &RenderGaussianCloud,
+    camera: &CameraApproximation,
+    controls: &crate::model::RenderControls,
+    use_gpu_projection: bool,
+    timings: &mut FrameTimingStats,
+) -> (usize, f32) {
+    visible_indices.clear();
+
+    let project_start = Instant::now();
+    if use_gpu_projection {
+        rebuild_compute_candidates(visible_indices, cloud, camera, controls);
+    } else {
+        rebuild_cpu_projected_visibility(visible_indices, cloud, camera, controls);
+    }
+    timings.project_ms += project_start.elapsed().as_secs_f32() * 1000.0;
+    let visible_before_cap = visible_indices.len();
+
+    let sort_start = Instant::now();
+    retain_nearest_sorted(visible_indices, controls.max_splats_rendered);
+    timings.sort_ms += sort_start.elapsed().as_secs_f32() * 1000.0;
+    let farthest_depth = visible_indices
+        .first()
+        .map(|visible| visible.camera_depth)
+        .unwrap_or(0.0);
+
+    (visible_before_cap, farthest_depth)
+}
+
+fn rebuild_compute_candidates(
+    visible_indices: &mut Vec<SortedSplatIndex>,
+    cloud: &RenderGaussianCloud,
+    camera: &CameraApproximation,
+    controls: &crate::model::RenderControls,
+) {
+    let clip_margin = 1.5_f32;
+    collect_visible_indices(
+        visible_indices,
+        cloud,
+        PARALLEL_SPLAT_THRESHOLD,
+        |index, mean_world| {
+            let opacity = cloud.opacities[index] * controls.opacity_scale;
+            if opacity <= 0.0 {
+                return None;
+            }
+
+            let mean_view = camera.view_from_world.transform_point3(mean_world);
+            let camera_depth = -mean_view.z;
+            if !camera_depth.is_finite() || camera_depth <= camera.near_plane {
+                return None;
+            }
+
+            let clip = camera.projection_from_view * mean_view.extend(1.0);
+            if !clip.is_finite() || clip.w.abs() <= 1e-6 {
+                return None;
+            }
+
+            let center_ndc = clip.truncate() / clip.w;
+            if center_ndc.x.abs() > clip_margin || center_ndc.y.abs() > clip_margin {
+                return None;
+            }
+
+            Some(SortedSplatIndex {
+                splat_index: index as u32,
+                camera_depth,
+            })
+        },
+    );
+}
+
+fn rebuild_cpu_projected_visibility(
+    visible_indices: &mut Vec<SortedSplatIndex>,
+    cloud: &RenderGaussianCloud,
+    camera: &CameraApproximation,
+    controls: &crate::model::RenderControls,
+) {
+    let tan_half_fov_y = (camera.vertical_fov * 0.5).tan().max(1e-6);
+    let focal_y = 1.0 / tan_half_fov_y;
+    let focal_x = focal_y / camera.aspect_ratio.max(1e-6);
+    let focal_max = focal_x.max(focal_y);
+    let viewport_min = camera.viewport_size_px.min_element().max(1.0);
+    collect_visible_indices(
+        visible_indices,
+        cloud,
+        PARALLEL_SPLAT_THRESHOLD,
+        |index, mean_world| {
+            let opacity = cloud.opacities[index] * controls.opacity_scale;
+            if opacity <= 0.0 {
+                return None;
+            }
+
+            let mean_view = camera.view_from_world.transform_point3(mean_world);
+            let camera_depth = -mean_view.z;
+            if !camera_depth.is_finite() || camera_depth <= camera.near_plane {
+                return None;
+            }
+
+            let center_ndc = Vec2::new(
+                focal_x * mean_view.x / camera_depth,
+                focal_y * mean_view.y / camera_depth,
+            );
+            if !center_ndc.is_finite() {
+                return None;
+            }
+
+            let approx_radius_ndc =
+                controls.sigma_coverage * cloud.scales[index].max_element().max(1e-6) * focal_max
+                    / camera_depth.max(1e-6);
+            let approx_radius_px = approx_radius_ndc * 0.5 * viewport_min;
+            if approx_radius_px < controls.min_radius_px {
+                return None;
+            }
+
+            if center_ndc.x + approx_radius_ndc < -1.0
+                || center_ndc.x - approx_radius_ndc > 1.0
+                || center_ndc.y + approx_radius_ndc < -1.0
+                || center_ndc.y - approx_radius_ndc > 1.0
+            {
+                return None;
+            }
+
+            Some(SortedSplatIndex {
+                splat_index: index as u32,
+                camera_depth,
+            })
+        },
+    );
+}
+
+fn retain_nearest_sorted(visible_indices: &mut Vec<SortedSplatIndex>, max_splats: usize) {
     if max_splats == 0 {
-        prepared.clear();
+        visible_indices.clear();
         return;
     }
 
-    if prepared.len() > max_splats {
+    if visible_indices.len() > max_splats {
         let nth = max_splats.saturating_sub(1);
-        prepared.select_nth_unstable_by(nth, |left, right| {
+        visible_indices.select_nth_unstable_by(nth, |left, right| {
             left.camera_depth
                 .partial_cmp(&right.camera_depth)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
-        prepared.truncate(max_splats);
+        visible_indices.truncate(max_splats);
     }
 
-    prepared.sort_by(|left, right| {
-        right
-            .camera_depth
-            .partial_cmp(&left.camera_depth)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    if visible_indices.len() >= PARALLEL_SPLAT_THRESHOLD {
+        visible_indices.par_sort_unstable_by(|left, right| {
+            right
+                .camera_depth
+                .partial_cmp(&left.camera_depth)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+    } else {
+        visible_indices.sort_by(|left, right| {
+            right
+                .camera_depth
+                .partial_cmp(&left.camera_depth)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+    }
+}
+
+fn collect_visible_indices<F>(
+    visible_indices: &mut Vec<SortedSplatIndex>,
+    cloud: &RenderGaussianCloud,
+    parallel_threshold: usize,
+    build: F,
+) where
+    F: Fn(usize, Vec3) -> Option<SortedSplatIndex> + Sync + Send,
+{
+    visible_indices.clear();
+    if cloud.len() >= parallel_threshold {
+        *visible_indices = cloud
+            .means_world
+            .par_iter()
+            .enumerate()
+            .filter_map(|(index, mean_world)| build(index, *mean_world))
+            .collect();
+    } else {
+        visible_indices.extend(
+            cloud
+                .means_world
+                .iter()
+                .enumerate()
+                .filter_map(|(index, mean_world)| build(index, *mean_world)),
+        );
+    }
 }
 
 fn approximate_bounds_from_results<'a, I, Idx>(centers: I) -> Option<(Vec3, Vec3)>
@@ -418,7 +575,7 @@ where
 fn extract_sh_coefficients(
     latest_at_results: &re_view::BlueprintResolvedLatestAtResults<'_>,
     expected_splats: usize,
-) -> Result<Option<ShCoefficientTensor>, String> {
+) -> Result<Option<RenderShCoefficients>, String> {
     let Some(tensor) = latest_at_results.get_mono::<re_sdk_types::components::TensorData>(
         GaussianSplats3D::descriptor_sh_coefficients().component,
     ) else {
@@ -461,8 +618,8 @@ fn extract_sh_coefficients(
         ));
     }
 
-    let coefficients = match &tensor.buffer {
-        re_sdk_types::datatypes::TensorBuffer::F32(values) => values.clone(),
+    let coefficients: Arc<[f32]> = match &tensor.buffer {
+        re_sdk_types::datatypes::TensorBuffer::F32(values) => Arc::from(values.as_ref()),
         other => {
             return Err(format!(
                 "invalid SH tensor dtype {:?}: expected Float32 coefficients",
@@ -483,9 +640,9 @@ fn extract_sh_coefficients(
         ));
     }
 
-    Ok(Some(ShCoefficientTensor {
+    Ok(Some(RenderShCoefficients {
         coeffs_per_channel,
-        coefficients: re_sdk_types::datatypes::TensorBuffer::F32(coefficients),
+        coefficients,
     }))
 }
 
@@ -550,4 +707,38 @@ fn fallback_camera(bounds: Option<(Vec3, Vec3)>) -> CameraApproximation {
         Vec2::new(1600.0, 900.0),
         0.01,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SortedSplatIndex, retain_nearest_sorted};
+
+    #[test]
+    fn retain_nearest_sorted_keeps_closest_n_back_to_front() {
+        let mut indices = vec![
+            SortedSplatIndex {
+                splat_index: 0,
+                camera_depth: 2.0,
+            },
+            SortedSplatIndex {
+                splat_index: 1,
+                camera_depth: 10.0,
+            },
+            SortedSplatIndex {
+                splat_index: 2,
+                camera_depth: 1.0,
+            },
+            SortedSplatIndex {
+                splat_index: 3,
+                camera_depth: 6.0,
+            },
+        ];
+
+        retain_nearest_sorted(&mut indices, 3);
+
+        assert_eq!(indices.len(), 3);
+        assert_eq!(indices[0].camera_depth, 6.0);
+        assert_eq!(indices[1].camera_depth, 2.0);
+        assert_eq!(indices[2].camera_depth, 1.0);
+    }
 }
