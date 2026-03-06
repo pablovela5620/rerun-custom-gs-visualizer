@@ -1,12 +1,13 @@
-use std::sync::Arc;
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
 use re_renderer::external::smallvec::smallvec;
 use re_renderer::external::wgpu;
 use re_renderer::renderer::{DrawData, DrawDataDrawable, DrawError, DrawInstruction, Renderer};
 
-use crate::model::{PreparedSplat, RenderControls};
+use crate::model::{PreparedSplat, RenderControls, SHARED_RENDER_STATE};
 
 mod gpu_data {
     use super::*;
@@ -85,6 +86,7 @@ mod tests {
 pub struct GaussianRenderer {
     bind_group_layout: re_renderer::GpuBindGroupLayoutHandle,
     render_pipeline_color: re_renderer::GpuRenderPipelineHandle,
+    batch_cache: Mutex<HashMap<String, CachedBatchResources>>,
 }
 
 #[derive(Clone)]
@@ -94,10 +96,18 @@ pub struct GaussianDrawData {
 
 #[derive(Clone)]
 struct GaussianBatch {
-    bind_group: re_renderer::GpuBindGroup,
+    bind_group: Arc<wgpu::BindGroup>,
     instance_buffer: Arc<wgpu::Buffer>,
     instance_count: u32,
     farthest_depth: f32,
+}
+
+struct CachedBatchResources {
+    uniform_buffer: Arc<wgpu::Buffer>,
+    bind_group: Arc<wgpu::BindGroup>,
+    instance_buffer: Arc<wgpu::Buffer>,
+    instance_capacity: usize,
+    cpu_instances: Vec<gpu_data::InstanceData>,
 }
 
 impl DrawData for GaussianDrawData {
@@ -138,17 +148,27 @@ impl GaussianDrawData {
         label: &str,
         controls: &RenderControls,
         splats: &[PreparedSplat],
-    ) {
+    ) -> f32 {
         if splats.is_empty() {
-            return;
+            return 0.0;
         }
 
         let renderer = ctx.renderer::<GaussianRenderer>();
-        let instances: Vec<gpu_data::InstanceData> = splats
-            .iter()
-            .copied()
-            .map(gpu_data::InstanceData::from_prepared)
-            .collect();
+        let (batch, upload_ms) = renderer.prepare_batch(ctx, label, controls, splats);
+        self.batches.push(batch);
+        upload_ms
+    }
+}
+
+impl GaussianRenderer {
+    fn prepare_batch(
+        &self,
+        ctx: &re_renderer::RenderContext,
+        label: &str,
+        controls: &RenderControls,
+        splats: &[PreparedSplat],
+    ) -> (GaussianBatch, f32) {
+        let upload_start = Instant::now();
         let farthest_depth = splats
             .iter()
             .map(|splat| splat.camera_depth)
@@ -161,39 +181,113 @@ impl GaussianDrawData {
             _pad0: 0.0,
             end_padding: [re_renderer::wgpu_buffer_types::PaddingRow::default(); 15],
         };
-        let uniform_buffer_entry =
-            re_renderer::create_and_fill_uniform_buffer(ctx, label.into(), uniform);
 
-        let bind_group = ctx.gpu_resources.bind_groups.alloc(
-            &ctx.device,
-            &ctx.gpu_resources,
-            &re_renderer::BindGroupDesc {
-                label: label.into(),
-                entries: smallvec![uniform_buffer_entry],
-                layout: renderer.bind_group_layout,
-            },
+        let mut cache = self.batch_cache.lock().unwrap();
+        let resources = cache
+            .entry(label.to_owned())
+            .or_insert_with(|| self.create_batch_resources(ctx, label, splats.len().max(1)));
+
+        if resources.instance_capacity < splats.len() {
+            self.grow_instance_buffer(ctx, label, resources, splats.len());
+        }
+
+        resources.cpu_instances.clear();
+        resources.cpu_instances.reserve(splats.len());
+        resources.cpu_instances.extend(
+            splats
+                .iter()
+                .copied()
+                .map(gpu_data::InstanceData::from_prepared),
         );
 
-        let bytes = bytemuck::cast_slice(&instances);
-        let instance_buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(label),
-            size: bytes.len() as u64,
-            usage: wgpu::BufferUsages::VERTEX,
-            mapped_at_creation: true,
-        });
-        instance_buffer
-            .slice(..)
-            .get_mapped_range_mut()
-            .copy_from_slice(bytes);
-        instance_buffer.unmap();
+        ctx.queue
+            .write_buffer(&resources.uniform_buffer, 0, bytemuck::bytes_of(&uniform));
+        ctx.queue.write_buffer(
+            &resources.instance_buffer,
+            0,
+            bytemuck::cast_slice(resources.cpu_instances.as_slice()),
+        );
 
-        self.batches.push(GaussianBatch {
-            bind_group,
-            instance_buffer: Arc::new(instance_buffer),
-            instance_count: instances.len() as u32,
-            farthest_depth,
-        });
+        (
+            GaussianBatch {
+                bind_group: resources.bind_group.clone(),
+                instance_buffer: resources.instance_buffer.clone(),
+                instance_count: resources.cpu_instances.len() as u32,
+                farthest_depth,
+            },
+            upload_start.elapsed().as_secs_f32() * 1000.0,
+        )
     }
+
+    fn create_batch_resources(
+        &self,
+        ctx: &re_renderer::RenderContext,
+        label: &str,
+        instance_capacity: usize,
+    ) -> CachedBatchResources {
+        let uniform_buffer = Arc::new(ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(&format!("{label}::uniform")),
+            size: std::mem::size_of::<gpu_data::UniformBuffer>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }));
+
+        let bind_group_layouts = ctx.gpu_resources.bind_group_layouts.resources();
+        let bind_group_layout = bind_group_layouts
+            .get(self.bind_group_layout)
+            .expect("gaussian bind-group layout should exist");
+        let bind_group = Arc::new(ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(&format!("{label}::bind_group")),
+            layout: bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buffer.as_entire_binding(),
+            }],
+        }));
+
+        let instance_capacity = next_instance_capacity(instance_capacity);
+        let instance_buffer = Arc::new(create_instance_buffer(ctx, label, instance_capacity));
+
+        CachedBatchResources {
+            uniform_buffer,
+            bind_group,
+            instance_buffer,
+            instance_capacity,
+            cpu_instances: Vec::with_capacity(instance_capacity),
+        }
+    }
+
+    fn grow_instance_buffer(
+        &self,
+        ctx: &re_renderer::RenderContext,
+        label: &str,
+        resources: &mut CachedBatchResources,
+        required_capacity: usize,
+    ) {
+        let next_capacity = next_instance_capacity(required_capacity);
+        resources.instance_buffer = Arc::new(create_instance_buffer(ctx, label, next_capacity));
+        resources.instance_capacity = next_capacity;
+        resources
+            .cpu_instances
+            .reserve(next_capacity.saturating_sub(resources.cpu_instances.capacity()));
+    }
+}
+
+fn create_instance_buffer(
+    ctx: &re_renderer::RenderContext,
+    label: &str,
+    instance_capacity: usize,
+) -> wgpu::Buffer {
+    ctx.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(&format!("{label}::instances")),
+        size: (instance_capacity.max(1) * std::mem::size_of::<gpu_data::InstanceData>()) as u64,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+fn next_instance_capacity(required_capacity: usize) -> usize {
+    required_capacity.max(1).next_power_of_two().max(1024)
 }
 
 impl Renderer for GaussianRenderer {
@@ -275,6 +369,7 @@ impl Renderer for GaussianRenderer {
         Self {
             bind_group_layout,
             render_pipeline_color,
+            batch_cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -286,6 +381,7 @@ impl Renderer for GaussianRenderer {
         draw_instructions: &[DrawInstruction<'_, GaussianDrawData>],
     ) -> Result<(), DrawError> {
         debug_assert_eq!(phase, re_renderer::DrawPhase::Transparent);
+        let draw_start = Instant::now();
 
         let pipeline = render_pipelines.get(self.render_pipeline_color)?;
         pass.set_pipeline(pipeline);
@@ -297,11 +393,18 @@ impl Renderer for GaussianRenderer {
                     continue;
                 };
 
-                pass.set_bind_group(1, &*batch.bind_group, &[]);
+                pass.set_bind_group(1, batch.bind_group.as_ref(), &[]);
                 pass.set_vertex_buffer(0, batch.instance_buffer.slice(..));
                 pass.draw(0..6, 0..batch.instance_count);
             }
         }
+
+        SHARED_RENDER_STATE
+            .lock()
+            .unwrap()
+            .stats
+            .timings
+            .draw_submit_ms = draw_start.elapsed().as_secs_f32() * 1000.0;
 
         Ok(())
     }

@@ -39,6 +39,9 @@ eframe.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 log.workspace = true
+glam.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 tracing-subscriber = { workspace = true, optional = true }
 tracing-tracy = { workspace = true, optional = true }

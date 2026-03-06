@@ -9,6 +9,7 @@ use brush_vfs::DataSource;
 use clap::{Error, Parser, builder::ArgPredicate, error::ErrorKind};
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use indicatif_log_bridge::LogWrapper;
+use std::path::PathBuf;
 use std::time::Duration;
 use tokio_stream::StreamExt;
 use tracing::trace_span;
@@ -32,6 +33,9 @@ pub struct Cli {
         help = "Spawn a viewer to visualize the training"
     )]
     pub with_viewer: bool,
+
+    #[arg(long, value_name = "PATH")]
+    pub camera_preset: Option<PathBuf>,
 
     #[clap(flatten)]
     pub train_stream: TrainStreamConfig,

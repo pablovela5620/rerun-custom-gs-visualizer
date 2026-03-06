@@ -152,10 +152,24 @@ impl Default for RenderControls {
 }
 
 #[derive(Clone, Debug, Default)]
+pub struct FrameTimingStats {
+    pub query_ms: f32,
+    pub project_ms: f32,
+    pub sh_ms: f32,
+    pub sort_ms: f32,
+    pub upload_ms: f32,
+    pub draw_submit_ms: f32,
+    pub cpu_total_ms: f32,
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct RenderStats {
     pub total_splats: usize,
     pub visible_splats: usize,
     pub drawn_splats: usize,
+    pub cache_hits: usize,
+    pub cache_misses: usize,
+    pub timings: FrameTimingStats,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -237,4 +251,5 @@ pub struct SceneSources {
     pub ply_path: Option<PathBuf>,
     pub colmap_path: Option<PathBuf>,
     pub image_root: Option<PathBuf>,
+    pub camera_preset_path: Option<PathBuf>,
 }

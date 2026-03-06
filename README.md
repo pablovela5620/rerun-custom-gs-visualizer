@@ -59,6 +59,7 @@ pixi run check
 pixi run test
 pixi run fmt
 pixi run clippy
+pixi run run-release
 pixi run example-splat
 pixi run example-chair
 pixi run brush-build
@@ -75,17 +76,29 @@ Launch with the built-in synthetic scene:
 pixi run run
 ```
 
+Launch a release build explicitly:
+
+```bash
+pixi run run-release
+```
+
 Launch with the included real Brush-trained example PLY:
 
 ```bash
 pixi run example-splat
 ```
 
+`example-splat` and `example-chair` intentionally use `cargo run --release` now. The earlier debug
+tasks were not representative for FPS comparisons against Brush.
+
 Open the same included example directly in Brush for comparison:
 
 ```bash
 pixi run example-splat-brush
 ```
+
+Both `example-splat` tasks use the checked-in `camera_presets/mask_example.json`, so Brush and
+Rerun start from the same world-space pose.
 
 Launch the higher-quality chair reference export in this viewer:
 
@@ -98,6 +111,8 @@ Open the same chair reference directly in Brush:
 ```bash
 pixi run example-chair-brush
 ```
+
+Both `example-chair` tasks use `camera_presets/chair_example.json` for the same reason.
 
 Regenerate the Brush chair reference from the vendored Brush snapshot:
 
@@ -132,12 +147,14 @@ Available CLI flags:
 - `--colmap <path>`
 - `--images <path>`
 - `--max-splats <n>`
+- `--camera-preset <path>`
 
 ## Included example assets
 
 - `examples/brush_mask_example_50steps.ply`: real Brush-generated test asset trained from the `mask-example-nerfstudio.zip` sample in `pablovela5620/splat-dataset`
 - `examples/brush_chair_30000steps.ply`: Brush-generated chair reference trained from `chair.zip`
 - `examples/synthetic_gaussians.ply`: tiny hand-authored sanity-check scene
+- `camera_presets/*.json`: shared world-space startup camera presets for Brush and Rerun comparisons
 - `third_party/brush`: pinned Brush snapshot for reproducible comparisons via pixi/Cargo
 
 ## Controls
@@ -153,6 +170,7 @@ The left panel exposes:
 ## Known limitations
 
 - The CPU projection path currently approximates the active Rerun camera from the Spatial3D eye-control blueprint rather than reading the exact internal renderer camera state.
+- Camera preset support currently seeds pose through `EyeControls3D`; Rerun still uses the built-in Spatial3D default perspective FOV, so the checked-in comparison presets use `55` degrees to match it.
 - Transparent ordering is global CPU sorting only. This is correct enough for V1 but not fast for very large clouds.
 - The debug ellipsoid overlay is capped and downsampled intentionally.
 - Only the common static PLY layout is supported in V1.

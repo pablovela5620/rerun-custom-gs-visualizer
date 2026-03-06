@@ -13,6 +13,7 @@ mimalloc = "0.1"
 re_crash_handler = "=0.30.0"
 re_log = "=0.30.0"
 re_log_channel = "=0.30.0"
+re_log_types = "=0.30.0"
 re_memory = "=0.30.0"
 re_query = "=0.30.0"
 re_renderer = "=0.30.0"
@@ -25,6 +26,8 @@ re_viewer = "=0.30.0"
 re_viewer_context = "=0.30.0"
 re_viewport_blueprint = "=0.30.0"
 rerun = { version = "=0.30.0", features = ["native_viewer"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 thiserror = "2.0"
 tokio = { version = "1.50", features = ["macros", "rt-multi-thread"] }
 

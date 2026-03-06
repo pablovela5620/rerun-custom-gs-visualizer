@@ -4,8 +4,11 @@ mod shared;
 
 use brush_cli::Cli;
 use brush_process::create_process;
-use brush_ui::app::App;
+use brush_ui::app::{App, StartupCameraPreset};
 use clap::Parser;
+use glam::Vec3;
+use serde::Deserialize;
+use std::path::Path;
 
 use crate::shared::startup;
 
@@ -24,6 +27,11 @@ fn is_console() -> bool {
 #[allow(clippy::unnecessary_wraps)] // Error isn't need on wasm but that's ok.
 fn main() -> Result<(), anyhow::Error> {
     let args = Cli::parse().validate()?;
+    let startup_camera = args
+        .camera_preset
+        .as_deref()
+        .map(load_camera_preset)
+        .transpose()?;
 
     startup();
 
@@ -96,7 +104,13 @@ fn main() -> Result<(), anyhow::Error> {
                 eframe::run_native(
                     title,
                     native_options,
-                    Box::new(move |cc| Ok(Box::new(App::new(cc, init_process)))),
+                    Box::new(move |cc| {
+                        Ok(Box::new(App::new(
+                            cc,
+                            init_process,
+                            startup_camera.clone(),
+                        )))
+                    }),
                 )?;
             } else {
                 // Manually init the device.
@@ -112,4 +126,53 @@ fn main() -> Result<(), anyhow::Error> {
         })?;
 
     Ok(())
+}
+
+#[derive(Deserialize)]
+struct CameraPresetFile {
+    position: [f32; 3],
+    look_target: [f32; 3],
+    up: [f32; 3],
+    fov_y_degrees: f64,
+}
+
+fn load_camera_preset(path: &Path) -> Result<StartupCameraPreset, anyhow::Error> {
+    let contents = std::fs::read_to_string(path)
+        .map_err(anyhow::Error::from)
+        .map_err(|err| anyhow::anyhow!("failed to read camera preset {}: {err}", path.display()))?;
+    let preset: CameraPresetFile = serde_json::from_str(&contents).map_err(anyhow::Error::from).map_err(
+        |err| anyhow::anyhow!("failed to parse camera preset {}: {err}", path.display()),
+    )?;
+
+    let position = Vec3::from_array(preset.position);
+    let look_target = Vec3::from_array(preset.look_target);
+    let up = Vec3::from_array(preset.up);
+
+    anyhow::ensure!(
+        position.is_finite() && look_target.is_finite() && up.is_finite(),
+        "camera preset {} contains non-finite values",
+        path.display()
+    );
+    anyhow::ensure!(
+        position.distance_squared(look_target) > 1e-6,
+        "camera preset {} has identical position and look_target",
+        path.display()
+    );
+    anyhow::ensure!(
+        up.length_squared() > 1e-6,
+        "camera preset {} has a zero up vector",
+        path.display()
+    );
+    anyhow::ensure!(
+        preset.fov_y_degrees > 1.0 && preset.fov_y_degrees < 179.0,
+        "camera preset {} has an invalid fov_y_degrees",
+        path.display()
+    );
+
+    Ok(StartupCameraPreset {
+        position,
+        look_target,
+        up,
+        fov_y_radians: preset.fov_y_degrees.to_radians(),
+    })
 }

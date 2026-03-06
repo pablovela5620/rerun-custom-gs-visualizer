@@ -14,7 +14,7 @@ use brush_process::message::ProcessMessage;
 use eframe::egui;
 use egui::{ThemePreference, Ui};
 use egui_tiles::{SimplificationOptions, Tabs, TileId, Tiles};
-use glam::Vec3;
+use glam::{Mat3, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -163,6 +163,36 @@ pub struct CameraSettings {
     pub clamping: CameraClamping,
 }
 
+#[derive(Clone, Debug)]
+pub struct StartupCameraPreset {
+    pub position: Vec3,
+    pub look_target: Vec3,
+    pub up: Vec3,
+    pub fov_y_radians: f64,
+}
+
+impl StartupCameraPreset {
+    pub fn apply(&self, process: &UiProcess) {
+        let forward = (self.look_target - self.position).normalize_or_zero();
+        let up_hint = self.up.normalize_or_zero();
+        if forward.length_squared() <= 1e-6 || up_hint.length_squared() <= 1e-6 {
+            return;
+        }
+
+        let right = forward.cross(up_hint).normalize_or_zero();
+        if right.length_squared() <= 1e-6 {
+            return;
+        }
+
+        let up = right.cross(forward).normalize_or_zero();
+        let rotation = Quat::from_mat3(&Mat3::from_cols(right, -up, forward)).normalize();
+        let focus_distance = self.position.distance(self.look_target);
+
+        process.set_focal_point(self.look_target, focus_distance, rotation);
+        process.set_cam_fov(self.fov_y_radians);
+    }
+}
+
 const TREE_STORAGE_KEY: &str = "brush_tile_tree_v3";
 
 pub struct App {
@@ -234,6 +264,7 @@ impl App {
     pub fn new(
         cc: &eframe::CreationContext,
         init_process: Option<brush_process::RunningProcess>,
+        startup_camera: Option<StartupCameraPreset>,
     ) -> Self {
         let state = cc
             .wgpu_render_state
@@ -251,6 +282,9 @@ impl App {
 
         if let Some(process) = init_process {
             context.connect_to_process(process);
+        }
+        if let Some(startup_camera) = &startup_camera {
+            startup_camera.apply(context.as_ref());
         }
 
         cc.egui_ctx
