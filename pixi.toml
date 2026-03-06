@@ -1,0 +1,55 @@
+[workspace]
+authors = ["pablo vela <pablovela5620@gmail.com>"]
+channels = ["conda-forge"]
+name = "gsplat-rerun"
+platforms = ["linux-64"]
+version = "0.1.0"
+
+[tasks.build]
+cmd = "cargo build"
+
+[tasks.check]
+cmd = "cargo check"
+
+[tasks.clippy]
+cmd = "cargo clippy --all-targets --all-features -- -D warnings"
+
+[tasks.fmt]
+cmd = "cargo fmt --all"
+
+[tasks.run]
+cmd = "cargo run --"
+
+[tasks.example-splat]
+cmd = "cargo run -- --ply examples/brush_mask_example_50steps.ply"
+
+[tasks.example-chair]
+cmd = "cargo run -- --ply examples/brush_chair_30000steps.ply"
+
+[tasks.brush-build]
+cmd = "cargo build --manifest-path third_party/brush/Cargo.toml --locked --release -p brush-app --bin brush"
+
+[tasks.brush-train-chair]
+cmd = "cargo run --manifest-path third_party/brush/Cargo.toml --locked --release -p brush-app --bin brush -- .artifacts/chair_dataset/unpacked/chair --total-steps 30000 --max-resolution 400 --eval-every 5000 --export-every 5000 --export-path ../../chair_brush_reference --export-name chair_{iter}.ply"
+
+[tasks.example-splat-brush]
+cmd = "cargo run --manifest-path third_party/brush/Cargo.toml --locked --release -p brush-app --bin brush -- --with-viewer examples/brush_mask_example_50steps.ply"
+
+[tasks.example-chair-brush]
+cmd = "cargo run --manifest-path third_party/brush/Cargo.toml --locked --release -p brush-app --bin brush -- --with-viewer examples/brush_chair_30000steps.ply"
+
+[tasks.test]
+cmd = "cargo test"
+
+[dependencies]
+clang = "*"
+cmake = "*"
+libxkbcommon = "*"
+pkg-config = "*"
+rust = "1.93.*"
+wayland = "*"
+xorg-libx11 = "*"
+xorg-libxcursor = "*"
+xorg-libxi = "*"
+xorg-libxinerama = "*"
+xorg-libxrandr = "*"

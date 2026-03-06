@@ -1,0 +1,7 @@
+Upstream repository: https://github.com/ArthurBrussee/brush
+Vendored commit: 40d3137d969048e22e959b2eac197d22b333357b
+Vendored on: 2026-03-06
+
+This copy is kept in-repo so Brush comparison runs can go through pixi and Cargo
+using the vendored Cargo.lock, rather than depending on an external checkout in
+/tmp.
