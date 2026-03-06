@@ -306,6 +306,39 @@ The most important conclusion from the latest runs is that the architecture is n
    - compare against Brush and CPU mode
    - only then consider GPU ordering/binning again
 
+## Pixi portability learnings
+
+- The first macOS portability pass should not hide fixed commands behind shell wrappers.
+- Pixi already supports platform-aware task commands through task templating, so the cleaner split is:
+  - fixed example/benchmark tasks live directly in `pixi.toml`
+  - thin shell wrappers remain only for passthrough argument-forwarding tasks like `view-ply` / `bench-ply`
+  - shell scripts also still make sense for multi-process capture pipelines like `compare-chair`
+- `pixi.toml` now targets:
+  - `linux-64`
+  - `osx-64`
+  - `osx-arm64`
+- Linux-only native packages were moved under `[target.linux-64.dependencies]`.
+- The fixed viewer tasks now choose the backend in Pixi:
+  - `vulkan` on Linux
+  - `metal` on macOS
+
+## Hugging Face dataset artifact flow
+
+- The chair reference should live in the same Hugging Face dataset repo as the source assets:
+  - `pablovela5620/splat-dataset`
+- Added Pixi tasks:
+  - `pixi run download-chair-reference`
+- The default remote path is:
+  - `viewer_references/brush_chair_30000steps.ply`
+- The default local download target is:
+  - `.artifacts/hf_assets/viewer_references/brush_chair_30000steps.ply`
+- The simplest shape is also the right one here:
+  - use the stock `hf` CLI from `huggingface_hub`
+  - keep the download logic directly in `pixi.toml`
+  - avoid custom helper code unless the CLI becomes limiting
+- The chair reference is still checked into the repo, so `pixi run example-chair` works on a fresh clone without any Hub call.
+- The download task is optional convenience, not part of the happy path.
+
 ## SH shading learnings
 
 - The loader already parses SH coefficients into `GaussianSet::sh_coeffs`.

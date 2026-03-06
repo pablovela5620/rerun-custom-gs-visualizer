@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$repo_root"
+
+source scripts/gsplat-common.sh
+
 if [[ "${1-}" == "--" ]]; then
   shift
 fi
@@ -19,10 +24,11 @@ base_name="$(basename "${ply_path}")"
 base_name="${base_name%.*}"
 report_path="${bench_dir}/${base_name}.json"
 
-exec cargo run --release -- \
+gsplat_prepare_args \
   --ply "${ply_path}" \
-  --wgpu-backend "${GSPLAT_WGPU_BACKEND:-vulkan}" \
   --benchmark-seconds "${GSPLAT_BENCH_SECONDS:-6}" \
   --benchmark-warmup-seconds "${GSPLAT_BENCH_WARMUP_SECONDS:-1}" \
   --benchmark-json "${report_path}" \
   "$@"
+
+exec cargo run --release -- "${GSPLAT_ARGS[@]}"

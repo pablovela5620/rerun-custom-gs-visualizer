@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$repo_root"
+
+source scripts/gsplat-common.sh
+
 if [[ "${1-}" == "--" ]]; then
   shift
 fi
@@ -13,4 +18,6 @@ fi
 ply_path="$1"
 shift
 
-exec cargo run --release -- --ply "$ply_path" "$@"
+gsplat_prepare_args --ply "$ply_path" "$@"
+
+exec cargo run --release -- "${GSPLAT_ARGS[@]}"

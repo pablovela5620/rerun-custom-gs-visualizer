@@ -4,6 +4,15 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
 
+if [[ "$(uname -s)" != "Linux" ]]; then
+  echo "pixi run compare-chair is currently Linux-only because it uses xvfb/X11 capture." >&2
+  exit 2
+fi
+
+source scripts/gsplat-common.sh
+gsplat_prepare_args --ply examples/brush_chair_30000steps.ply --camera-preset camera_presets/chair_example.json
+rerun_args=("${GSPLAT_ARGS[@]}")
+
 output_dir=".artifacts/render_compare"
 mkdir -p "$output_dir"
 
@@ -29,11 +38,11 @@ capture() {
 
 capture \
   "chair_rerun_cpu" \
-  "target/release/gsplat-rerun --ply examples/brush_chair_30000steps.ply --camera-preset camera_presets/chair_example.json --wgpu-backend vulkan --renderer-path cpu"
+  "target/release/gsplat-rerun ${rerun_args[*]} --renderer-path cpu"
 
 capture \
   "chair_rerun_compute" \
-  "target/release/gsplat-rerun --ply examples/brush_chair_30000steps.ply --camera-preset camera_presets/chair_example.json --wgpu-backend vulkan --renderer-path compute"
+  "target/release/gsplat-rerun ${rerun_args[*]} --renderer-path compute"
 
 capture \
   "chair_brush" \

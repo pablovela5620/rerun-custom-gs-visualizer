@@ -2,7 +2,7 @@
 authors = ["pablo vela <pablovela5620@gmail.com>"]
 channels = ["conda-forge"]
 name = "gsplat-rerun"
-platforms = ["linux-64"]
+platforms = ["linux-64", "osx-64", "osx-arm64"]
 version = "0.1.0"
 
 [tasks.build]
@@ -21,7 +21,7 @@ cmd = "cargo fmt --all"
 cmd = "cargo run --"
 
 [tasks.run-release]
-cmd = "cargo run --release --"
+cmd = "cargo run --release -- --wgpu-backend {% if pixi.is_osx %}metal{% else %}vulkan{% endif %}"
 
 [tasks.view-ply]
 cmd = "scripts/view-ply.sh"
@@ -29,20 +29,23 @@ cmd = "scripts/view-ply.sh"
 [tasks.bench-ply]
 cmd = "scripts/bench-ply.sh"
 
+[tasks.download-chair-reference]
+cmd = "hf download pablovela5620/splat-dataset viewer_references/brush_chair_30000steps.ply --repo-type dataset --revision main --local-dir .artifacts/hf_assets/viewer_references"
+
 [tasks.example-splat]
-cmd = "cargo run --release -- --ply examples/brush_mask_example_50steps.ply --camera-preset camera_presets/mask_example.json --wgpu-backend vulkan"
+cmd = "cargo run --release -- --ply examples/brush_mask_example_50steps.ply --camera-preset camera_presets/mask_example.json --wgpu-backend {% if pixi.is_osx %}metal{% else %}vulkan{% endif %}"
 
 [tasks.bench-example-splat]
-cmd = "cargo run --release -- --ply examples/brush_mask_example_50steps.ply --camera-preset camera_presets/mask_example.json --wgpu-backend vulkan --benchmark-seconds 6 --benchmark-warmup-seconds 1 --benchmark-json .artifacts/bench/example_splat.json"
+cmd = "cargo run --release -- --ply examples/brush_mask_example_50steps.ply --camera-preset camera_presets/mask_example.json --benchmark-seconds 6 --benchmark-warmup-seconds 1 --benchmark-json .artifacts/bench/example_splat.json --wgpu-backend {% if pixi.is_osx %}metal{% else %}vulkan{% endif %}"
 
 [tasks.example-chair]
-cmd = "cargo run --release -- --ply examples/brush_chair_30000steps.ply --camera-preset camera_presets/chair_example.json --wgpu-backend vulkan"
+cmd = "cargo run --release -- --ply examples/brush_chair_30000steps.ply --camera-preset camera_presets/chair_example.json --wgpu-backend {% if pixi.is_osx %}metal{% else %}vulkan{% endif %}"
 
 [tasks.bench-reference]
-cmd = "cargo run --release -- --ply examples/brush_chair_30000steps.ply --camera-preset camera_presets/chair_example.json --wgpu-backend vulkan --benchmark-seconds 6 --benchmark-warmup-seconds 1 --benchmark-json .artifacts/bench/chair_reference.json"
+cmd = "cargo run --release -- --ply examples/brush_chair_30000steps.ply --camera-preset camera_presets/chair_example.json --benchmark-seconds 6 --benchmark-warmup-seconds 1 --benchmark-json .artifacts/bench/chair_reference.json --wgpu-backend {% if pixi.is_osx %}metal{% else %}vulkan{% endif %}"
 
 [tasks.bench-example-chair]
-cmd = "cargo run --release -- --ply examples/brush_chair_30000steps.ply --camera-preset camera_presets/chair_example.json --wgpu-backend vulkan --benchmark-seconds 6 --benchmark-warmup-seconds 1 --benchmark-json .artifacts/bench/example_chair.json"
+cmd = "cargo run --release -- --ply examples/brush_chair_30000steps.ply --camera-preset camera_presets/chair_example.json --benchmark-seconds 6 --benchmark-warmup-seconds 1 --benchmark-json .artifacts/bench/example_chair.json --wgpu-backend {% if pixi.is_osx %}metal{% else %}vulkan{% endif %}"
 
 [tasks.brush-build]
 cmd = "cargo build --manifest-path third_party/brush/Cargo.toml --locked --release -p brush-app --bin brush"
@@ -68,9 +71,13 @@ cmd = "cargo test"
 [dependencies]
 clang = "*"
 cmake = "*"
-libxkbcommon = "*"
+huggingface_hub = "*"
 pkg-config = "*"
+python = "3.12.*"
 rust = "1.93.*"
+
+[target.linux-64.dependencies]
+libxkbcommon = "*"
 wayland = "*"
 xorg-libx11 = "*"
 xorg-libxcursor = "*"

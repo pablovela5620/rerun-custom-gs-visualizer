@@ -46,10 +46,13 @@ When the active `wgpu` backend does not support compute storage buffers for this
 ## Pixi setup
 
 This repo is configured to use `pixi` for the Rust toolchain and native viewer dependencies.
+The normal first-run flow is just:
 
 ```bash
-pixi install
+pixi run example-chair
 ```
+
+Pixi will create the environment automatically on first use.
 
 Useful tasks:
 
@@ -61,6 +64,7 @@ pixi run clippy
 pixi run run-release
 pixi run view-ply -- /absolute/path/to/scene.ply
 pixi run bench-ply -- /absolute/path/to/scene.ply
+pixi run download-chair-reference
 pixi run example-splat
 pixi run example-chair
 pixi run bench-reference
@@ -94,6 +98,13 @@ pixi run example-splat
 
 `example-splat` and `example-chair` intentionally use `cargo run --release` now. The earlier debug
 tasks were not representative for FPS comparisons against Brush.
+
+The fixed viewer tasks select a backend automatically:
+
+- Linux: `vulkan`
+- macOS: `metal`
+
+That backend selection now lives directly in `pixi.toml`, not in extra wrapper scripts.
 
 Open the same included example directly in Brush for comparison:
 
@@ -134,6 +145,30 @@ pixi run compare-chair
 ```
 
 That task writes screenshots and logs under `.artifacts/render_compare/`.
+It is currently Linux-only because it uses `xvfb` plus X11 capture.
+
+Download that same reference back from Hugging Face:
+
+```bash
+pixi run download-chair-reference
+```
+
+The default remote path is:
+
+```text
+datasets/pablovela5620/splat-dataset/viewer_references/brush_chair_30000steps.ply
+```
+
+These tasks now use the plain `hf` CLI from `huggingface_hub`, not a custom helper script.
+
+The default local download target is:
+
+```text
+.artifacts/hf_assets/viewer_references/brush_chair_30000steps.ply
+```
+
+`pixi run example-chair` does not depend on this download task. The chair reference PLY is already
+checked into the repo, so a fresh clone can run the example directly.
 
 Regenerate the Brush chair reference from the vendored Brush snapshot:
 
