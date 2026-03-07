@@ -31,6 +31,8 @@ pub(super) fn send_startup_blueprint(
     recording: &rerun::RecordingStream,
     preset: Option<&CameraPreset>,
 ) -> anyhow::Result<()> {
+    // The viewer always starts from a known Spatial3D blueprint so screenshots, benchmarks, and
+    // Brush comparisons share the same panel/layout state.
     let (blueprint, storage) = re_sdk::RecordingStreamBuilder::new(APP_ID)
         .blueprint()
         .memory()?;

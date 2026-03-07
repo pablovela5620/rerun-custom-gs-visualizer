@@ -154,6 +154,7 @@ pub struct GaussianDrawData {
     batches: Vec<GaussianBatch>,
 }
 
+/// Extra counters returned while preparing one renderer batch.
 pub struct BatchSubmission {
     pub upload_ms: f32,
     pub extra_draw_data: Option<re_renderer::QueueableDrawData>,
@@ -179,12 +180,14 @@ struct GaussianBatch {
 
 #[derive(Clone)]
 enum GaussianBatchPayload {
+    // The classic path renders instanced quads directly.
     Instances {
         render_bind_group: Arc<wgpu::BindGroup>,
         instance_buffer: Arc<wgpu::Buffer>,
         instance_count: u32,
         indirect_draw_buffer: Option<Arc<wgpu::Buffer>>,
     },
+    // The compute tile path rasterizes into an intermediate target, then blits it back.
     RasterBlit {
         composite_bind_group: Arc<wgpu::BindGroup>,
     },

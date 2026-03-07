@@ -1,3 +1,5 @@
+//! GPU regression tests for the dynamic radix-sort stage.
+
 use std::sync::mpsc;
 
 use bytemuck::{Pod, Zeroable};

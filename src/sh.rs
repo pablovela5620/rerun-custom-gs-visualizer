@@ -4,6 +4,7 @@ use glam::Vec3;
 
 pub const SH_C0: f32 = 0.282_094_8;
 
+/// Brush-style activation step applied after SH evaluation.
 pub fn activate_sh_rgb(raw_rgb: [f32; 3]) -> [f32; 3] {
     [
         (raw_rgb[0] + 0.5).max(0.0),
@@ -12,14 +13,17 @@ pub fn activate_sh_rgb(raw_rgb: [f32; 3]) -> [f32; 3] {
     ]
 }
 
+/// Converts stored DC coefficients into the raw pre-activation RGB value.
 pub fn sh_dc_to_raw_rgb(dc: [f32; 3]) -> [f32; 3] {
     [dc[0] * SH_C0, dc[1] * SH_C0, dc[2] * SH_C0]
 }
 
+/// Converts DC coefficients all the way to the activated RGB used by degree-0 splats.
 pub fn sh_dc_to_rgb(dc: [f32; 3]) -> [f32; 3] {
     activate_sh_rgb(sh_dc_to_raw_rgb(dc))
 }
 
+/// Encodes an RGB color into the stored SH DC coefficient form.
 pub fn rgb_to_sh_dc(rgb: [f32; 3]) -> [f32; 3] {
     [
         (rgb[0] - 0.5) / SH_C0,
@@ -28,6 +32,7 @@ pub fn rgb_to_sh_dc(rgb: [f32; 3]) -> [f32; 3] {
     ]
 }
 
+/// Maps a coefficient count back to an SH degree.
 pub fn sh_degree_from_coeffs(coeffs_per_channel: usize) -> Option<u32> {
     match coeffs_per_channel {
         1 => Some(0),
@@ -39,15 +44,18 @@ pub fn sh_degree_from_coeffs(coeffs_per_channel: usize) -> Option<u32> {
     }
 }
 
+/// Returns the number of coefficients per channel for a supported degree.
 pub fn sh_coeffs_for_degree(degree: u32) -> Option<usize> {
     (degree <= 4).then_some(((degree + 1) * (degree + 1)) as usize)
 }
 
+/// Evaluates raw SH without the final activation step.
 pub fn evaluate_sh_rgb_raw(
     coefficients: &[f32],
     coeffs_per_channel: usize,
     view_direction: Vec3,
 ) -> Option<[f32; 3]> {
+    // This matches Brush's basis ordering so the CPU path, GPU path, and parity tests all agree.
     let degree = sh_degree_from_coeffs(coeffs_per_channel)?;
     if coefficients.len() < coeffs_per_channel * 3 {
         return None;
@@ -160,6 +168,7 @@ pub fn evaluate_sh_rgb_raw(
     Some(color.to_array())
 }
 
+/// Evaluates SH and applies the Brush-compatible activation step.
 pub fn evaluate_sh_rgb(
     coefficients: &[f32],
     coeffs_per_channel: usize,

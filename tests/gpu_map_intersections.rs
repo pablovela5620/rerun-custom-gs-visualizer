@@ -1,3 +1,5 @@
+//! GPU regression tests for mapping projected splats to tile intersections.
+
 use std::sync::mpsc;
 
 use bytemuck::{Pod, Zeroable};

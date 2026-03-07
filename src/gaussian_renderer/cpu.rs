@@ -51,6 +51,8 @@ impl GaussianRenderer {
         resources.cpu_instances.clear();
         resources.cpu_instances.reserve(visible_indices.len());
 
+        // Build the exact projected splats on CPU. This path doubles as a fallback and as a
+        // correctness reference when debugging the compute renderer.
         for visible in visible_indices {
             let index = visible.splat_index as usize;
             let base_opacity = cloud.opacities[index].clamp(0.0, 1.0);
@@ -115,6 +117,7 @@ pub(super) fn sh_color_for_splat(
     splat_index: usize,
     view_direction: Vec3,
 ) -> Option<[f32; 3]> {
+    // If higher-order SH is missing, the DC term is already the correct color.
     let coeffs_per_channel = sh.coeffs_per_channel;
     let coeffs = sh.coefficients.as_ref();
     let coeff_stride = coeffs_per_channel.checked_mul(3)?;

@@ -1,3 +1,5 @@
+//! Coverage for the GraphDECO / Brush-style PLY loader.
+
 use std::fs;
 
 use approx::assert_relative_eq;

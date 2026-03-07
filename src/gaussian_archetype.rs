@@ -1,13 +1,24 @@
+//! Custom Rerun archetype used to log one batched Gaussian cloud per entity path.
+//!
+//! The archetype mirrors the renderer-facing data model closely so the visualizer can query one
+//! entity, rebuild a render cloud, and hand that directly to the custom renderer.
+
 use re_sdk_types::try_serialize_field;
 use rerun::Component as _;
 
 #[derive(Clone, Debug, Default)]
 pub struct GaussianSplats3D {
+    /// Per-splat world-space means.
     pub centers: Option<rerun::SerializedComponentBatch>,
+    /// Per-splat orientation as unit quaternions.
     pub quaternions: Option<rerun::SerializedComponentBatch>,
+    /// Per-splat anisotropic scale.
     pub scales: Option<rerun::SerializedComponentBatch>,
+    /// Per-splat opacity.
     pub opacities: Option<rerun::SerializedComponentBatch>,
+    /// Degree-0 color / SH DC term.
     pub colors: Option<rerun::SerializedComponentBatch>,
+    /// Optional higher-order SH coefficients packed as a tensor batch.
     pub sh_coefficients: Option<rerun::SerializedComponentBatch>,
 }
 
@@ -37,6 +48,7 @@ impl rerun::Archetype for GaussianSplats3D {
 }
 
 impl GaussianSplats3D {
+    // These descriptors are queried directly by the visualizer, so keep them explicit and stable.
     #[inline]
     pub fn descriptor_centers() -> rerun::ComponentDescriptor {
         rerun::ComponentDescriptor {
@@ -98,6 +110,7 @@ impl GaussianSplats3D {
         opacities: impl IntoIterator<Item = impl Into<rerun::components::Opacity>>,
         colors: impl IntoIterator<Item = impl Into<rerun::components::Color>>,
     ) -> Self {
+        // Callers almost always already own batched arrays, so the builder stays intentionally flat.
         Self::default()
             .with_many_centers(centers)
             .with_many_quaternions(quaternions)

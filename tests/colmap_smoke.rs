@@ -1,3 +1,5 @@
+//! Smoke test for the text COLMAP loader.
+
 use std::fs;
 
 use approx::assert_relative_eq;

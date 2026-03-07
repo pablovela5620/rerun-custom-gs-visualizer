@@ -129,6 +129,8 @@ impl GsplatApp {
     }
 
     fn update_capture_screenshot(&mut self, ctx: &egui::Context) {
+        // The regression tooling drives the live viewer through this path and waits for a real
+        // per-view screenshot rather than scraping the window contents.
         let Some(capture) = self.capture_screenshot.as_mut() else {
             return;
         };
@@ -160,6 +162,7 @@ impl GsplatApp {
     }
 
     fn controls_ui(&mut self, ctx: &egui::Context) {
+        // The panel only talks to `SHARED_RENDER_STATE`, so UI stays decoupled from the renderer.
         if !self.show_controls {
             return;
         }

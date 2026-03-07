@@ -18,6 +18,7 @@ use crate::sh::rgb_to_sh_dc;
 
 impl GsplatApp {
     pub(super) fn reload_from_sources(&mut self) -> anyhow::Result<()> {
+        // Loading always means: parse external data, update the in-memory scene, then relog it.
         let (gaussians, colmap) = load_scene_sources(&self.sources)?;
 
         self.gaussians = gaussians;
@@ -208,6 +209,7 @@ pub(super) fn synthetic_scene() -> GaussianSet {
 fn load_scene_sources(
     sources: &SceneSources,
 ) -> anyhow::Result<(Option<GaussianSet>, Option<ColmapScene>)> {
+    // The app always has at least one scene: either the requested source or the synthetic fallback.
     let gaussians = if let Some(path) = &sources.ply_path {
         Some(load_gaussian_ply(path).map_err(anyhow::Error::from)?)
     } else if sources.colmap_path.is_none() {
@@ -229,6 +231,7 @@ fn capped_debug_ellipsoids(
     gaussians: &GaussianSet,
     max_items: usize,
 ) -> (Vec<Vec3>, Vec<Vec3>, Vec<Quat>) {
+    // The debug overlay is intentionally capped so dense scenes stay usable.
     let count = gaussians.len();
     let step = (count / max_items.max(1)).max(1);
 

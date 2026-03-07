@@ -1,3 +1,5 @@
+//! Keeps the WGSL sources parseable even on machines that only exercise the CPU fallback path.
+
 #[test]
 fn gaussian_project_shader_parses() {
     naga::front::wgsl::parse_str(include_str!("../shader/gaussian_project.wgsl"))

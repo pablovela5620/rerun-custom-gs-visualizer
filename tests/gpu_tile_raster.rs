@@ -1,3 +1,5 @@
+//! GPU regression tests for the tile raster stage.
+
 use std::num::NonZeroU32;
 use std::sync::mpsc;
 

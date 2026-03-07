@@ -1,3 +1,5 @@
+//! Minimal Brush-style SH reference used only by tests.
+
 use glam::Vec3;
 
 const SH_C0: f32 = 0.282_094_8;

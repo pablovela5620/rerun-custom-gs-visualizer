@@ -1,3 +1,5 @@
+// Classic instanced-quad splat shader used by the CPU fallback path.
+
 #import <types.wgsl>
 #import <global_bindings.wgsl>
 

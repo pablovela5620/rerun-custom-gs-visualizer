@@ -35,9 +35,13 @@ pub struct ColmapPoint3D {
 
 #[derive(Clone, Debug, Default)]
 pub struct ColmapScene {
+    /// Parsed camera intrinsics by camera id.
     pub cameras: Vec<ColmapCamera>,
+    /// Parsed image records, including world-space pose conversion.
     pub images: Vec<ColmapImage>,
+    /// Sparse 3D points.
     pub points3d: Vec<ColmapPoint3D>,
+    /// Image root used to locate source images for optional logging.
     pub image_root: Option<PathBuf>,
 }
 

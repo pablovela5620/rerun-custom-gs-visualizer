@@ -32,6 +32,7 @@ impl GaussianRenderer {
             .expect("compute pipelines should exist when compute mode is enabled");
         let selected_limit = visible_indices.len().max(1);
 
+        // Step 1: make sure the persistent per-cloud buffers are large enough for this frame.
         if resources.instance_capacity < selected_limit {
             self.grow_instance_buffer(ctx, label, resources, selected_limit);
         }
@@ -117,6 +118,9 @@ impl GaussianRenderer {
             bytemuck::bytes_of(&map_uniform),
         );
 
+        // Step 2: upload the CPU-provided candidate ordering. The compute path starts from the
+        // same visible list as the stable CPU path, then moves the heavy projection/raster work
+        // onto the GPU.
         compute.cpu_indices.clear();
         compute.cpu_indices.reserve(visible_indices.len());
         compute.cpu_indices.extend(
@@ -134,6 +138,7 @@ impl GaussianRenderer {
         let (project_x, project_y) =
             dispatch_grid_1d(selected_limit as u32, PROJECT_WORKGROUP_SIZE);
         {
+            // Step 3: project, count tile intersections, and map each splat to its tile coverage.
             let mut encoder = ctx.active_frame.before_view_builder_encoder.lock();
             let mut compute_pass = encoder
                 .get()
@@ -173,6 +178,8 @@ impl GaussianRenderer {
             .iter_mut()
             .find(|slot| slot.state == IntersectionCountReadbackState::Idle)
         {
+            // Read back the exact intersection demand so dense scenes can grow the staging buffers
+            // safely on a later frame without stalling the normal render path.
             *slot.result.lock().unwrap() = None;
             let mut encoder = ctx.active_frame.before_view_builder_encoder.lock();
             encoder.get().copy_buffer_to_buffer(
@@ -193,6 +200,8 @@ impl GaussianRenderer {
         let (sort_reduce_x, sort_reduce_y) =
             dispatch_grid_for_workgroups(compute.sort_reduce_workgroup_count.max(1));
         for pass_index in 0..sort_passes {
+            // Step 4: radix-sort the tile intersections so each tile can consume a contiguous
+            // intersection range during raster.
             let sort_uniform_buffer = Arc::new(ctx.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(&format!("{label}::sort_uniform_pass_{pass_index}")),
                 size: std::mem::size_of::<gpu_data::SortUniformBuffer>() as u64,
@@ -366,6 +375,8 @@ impl GaussianRenderer {
         }
 
         {
+            // Step 5: turn sorted tile intersections into per-tile ranges, raster each tile, then
+            // queue a fullscreen composite back into the normal Rerun draw graph.
             let mut encoder = ctx.active_frame.before_view_builder_encoder.lock();
             encoder
                 .get()

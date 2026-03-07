@@ -1,3 +1,5 @@
+//! SH parity tests against a tiny Brush-derived reference implementation.
+
 #[path = "support/brush_sh.rs"]
 mod brush_sh;
 

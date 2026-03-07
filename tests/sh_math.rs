@@ -1,3 +1,5 @@
+//! Unit tests for SH helpers that do not require the full renderer stack.
+
 use approx::assert_relative_eq;
 use glam::Vec3;
 

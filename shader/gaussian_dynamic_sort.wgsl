@@ -1,3 +1,5 @@
+// GPU radix-sort over tile intersection ids.
+
 struct SortUniformBuffer {
     shift: u32,
     total_keys_unused: u32,

@@ -1,3 +1,5 @@
+// Fullscreen composite pass for the tile-raster path.
+
 struct VsOut {
     @builtin(position) position: vec4f,
 };

@@ -11,9 +11,13 @@ pub const RECORDING_NAME: &str = "Gaussian Splat Viewer";
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct SceneSources {
+    /// Main Gaussian scene file.
     pub ply_path: Option<PathBuf>,
+    /// Optional COLMAP sparse reconstruction root.
     pub colmap_path: Option<PathBuf>,
+    /// Optional explicit image root for COLMAP source images.
     pub image_root: Option<PathBuf>,
+    /// Optional startup camera preset.
     pub camera_preset_path: Option<PathBuf>,
 }
 

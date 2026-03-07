@@ -10,8 +10,11 @@ use super::GsplatApp;
 use crate::render_state::{RendererDiagnostics, SHARED_RENDER_STATE};
 
 pub(super) struct BenchmarkRun {
+    /// Start time of the benchmark window.
     pub started_at: Instant,
+    /// Initial period ignored while pipelines and caches settle.
     pub warmup_seconds: f32,
+    /// Total benchmark duration, including warmup.
     pub total_seconds: f32,
     pub output_json: Option<PathBuf>,
     pub samples: u64,
@@ -26,6 +29,7 @@ pub(super) struct BenchmarkRun {
 
 #[derive(Debug, Serialize)]
 pub(super) struct BenchmarkReport {
+    /// Active renderer path for the benchmarked run.
     pub renderer_path: String,
     pub capability_tier: String,
     pub backend_type: String,
@@ -43,6 +47,7 @@ pub(super) struct BenchmarkReport {
 }
 
 impl BenchmarkRun {
+    /// Creates a benchmark session for the runtime app loop.
     pub(super) fn new(
         total_seconds: f32,
         warmup_seconds: f32,
@@ -154,6 +159,7 @@ impl GsplatApp {
 }
 
 pub(super) fn write_benchmark_report(path: &Path, report: &BenchmarkReport) -> anyhow::Result<()> {
+    // The JSON shape is part of the regression tooling contract, so keep the writer simple.
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }

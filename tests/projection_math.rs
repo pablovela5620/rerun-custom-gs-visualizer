@@ -1,3 +1,5 @@
+//! CPU projection math regressions.
+
 use approx::assert_relative_eq;
 use glam::{Quat, Vec2, Vec3};
 use gsplat_rerun::camera::make_camera_approximation;

@@ -1,3 +1,5 @@
+//! GPU regression tests for the exact projection/visibility pass.
+
 use std::sync::mpsc;
 
 use bytemuck::{Pod, Zeroable};

@@ -1,3 +1,8 @@
+// Tile-local Gaussian raster pass.
+//
+// Each workgroup shades one tile. The inputs have already been sorted by tile and compacted, so
+// the shader can iterate a contiguous intersection range and accumulate front-to-back color.
+
 struct ProjectedTileSplat {
     xy_px: vec2f,
     conic_xyy_opacity: vec4f,
@@ -70,6 +75,7 @@ fn main(
     let tile_id = tile_loc.x + tile_loc.y * uniforms.tile_bounds.x;
 
     if local_index == 0u {
+        // The whole workgroup uses one shared range, so lane 0 fetches it once.
         range_uniform = vec2u(tile_offsets[tile_id * 2u], tile_offsets[tile_id * 2u + 1u]);
     }
     workgroupBarrier();
@@ -83,6 +89,7 @@ fn main(
         let remaining = min(TILE_SIZE, range.y - batch_start);
         workgroupBarrier();
         if local_index < remaining {
+            // Load one batch of splats for the current tile into shared memory.
             let load_isect_id = batch_start + local_index;
             let compact_gid = compact_gid_from_isect[load_isect_id];
             local_batch[local_index] = projected[compact_gid];

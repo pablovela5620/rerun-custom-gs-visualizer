@@ -1,3 +1,11 @@
+// Exact projection / visibility pass for the compute renderer.
+//
+// Input: CPU-provided visible candidate ordering plus the canonical Gaussian buffers.
+// Output:
+// - projected splat instances for the classic draw path
+// - projected tile splats for the tile raster path
+// - visibility flags and tile hit counts used by later compute stages
+
 struct ProjectUniformBuffer {
     view_from_world: mat4x4f,
     projection_from_view: mat4x4f,
@@ -189,6 +197,8 @@ fn brush_covariance_in_pixels(
     pixel_center: vec2f,
     view_linear: mat3x3f,
 ) -> mat2x2f {
+    // This is the local linearization used by Brush-style projection: transform covariance into
+    // view space, apply the camera Jacobian, then regularize in pixel space.
     let covariance_view = view_linear * covariance_world * transpose(view_linear);
     let jacobian_rows =
         brush_camera_jacobian_rows(mean_camera, focal_px, viewport_size_px, pixel_center);

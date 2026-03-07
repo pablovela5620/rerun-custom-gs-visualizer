@@ -1,3 +1,8 @@
+//! Offscreen reference renderer used by parity tooling.
+//!
+//! This intentionally uses the repo's CPU reference math path instead of the live viewer
+//! swapchain path. That keeps it deterministic and easy to compare against Brush.
+
 use std::path::PathBuf;
 
 use clap::Parser;
@@ -41,6 +46,7 @@ struct Args {
 }
 
 fn main() -> anyhow::Result<()> {
+    // Load one PLY, build one camera, and raster into a PNG for the comparison scripts.
     let args = Args::parse();
     let preset = CameraPreset::load(&args.camera_preset)?;
     let gaussians = load_gaussian_ply(&args.ply)?;
@@ -92,6 +98,7 @@ fn main() -> anyhow::Result<()> {
         prepared.push(build_prepared_splat(projected, color_rgb, base_opacity));
     }
 
+    // Match the live renderer's back-to-front alpha compositing order.
     prepared.sort_by(|left, right| {
         right
             .camera_depth
@@ -126,6 +133,8 @@ fn rasterize_prepared_splats(
     prepared: &[PreparedSplat],
     alpha_discard_threshold: f32,
 ) -> RgbImage {
+    // This is a compact CPU implementation of the same projected-splat idea used by the live
+    // renderer. It is an oracle for parity, not a performance path.
     let width_usize = width as usize;
     let height_usize = height as usize;
     let mut accum = vec![[0.0_f32; 4]; width_usize * height_usize];

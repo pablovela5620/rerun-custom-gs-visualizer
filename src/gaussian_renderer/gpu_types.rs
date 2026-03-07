@@ -12,8 +12,11 @@ use crate::projection::PreparedSplat;
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct UniformBuffer {
+    /// User-facing radius multiplier.
     pub radius_scale: f32,
+    /// User-facing opacity multiplier.
     pub opacity_scale: f32,
+    /// Fragment alpha discard threshold.
     pub alpha_discard_threshold: f32,
     pub _pad0: f32,
     pub end_padding: [re_renderer::wgpu_buffer_types::PaddingRow; 15],
@@ -22,10 +25,15 @@ pub struct UniformBuffer {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct ProjectUniformBuffer {
+    /// Camera view matrix.
     pub view_from_world: [[f32; 4]; 4],
+    /// Camera projection matrix.
     pub projection_from_view: [[f32; 4]; 4],
+    /// Camera position in world space.
     pub camera_world_position: [f32; 4],
+    /// Viewport size plus near-plane / min-radius payload.
     pub viewport_and_near: [f32; 4],
+    /// Sigma coverage, selected count, and SH metadata packed for WGSL.
     pub sigma_and_counts: [u32; 4],
     pub _pad: [[u32; 4]; 1],
 }
@@ -65,7 +73,9 @@ pub struct RasterUniformBuffer {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct DrawIndirectArgs {
+    /// Number of vertices emitted by the draw.
     pub vertex_count: u32,
+    /// Number of instances emitted by the draw.
     pub instance_count: u32,
     pub first_vertex: u32,
     pub first_instance: u32,

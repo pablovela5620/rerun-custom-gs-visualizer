@@ -1,3 +1,5 @@
+// Maps each projected splat to the tiles it overlaps.
+
 struct MapUniformBuffer {
     total_selected: u32,
     intersection_capacity: u32,

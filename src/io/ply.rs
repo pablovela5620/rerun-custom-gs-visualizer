@@ -1,3 +1,8 @@
+//! Static Gaussian `.ply` loader.
+//!
+//! The loader is intentionally format-specific: it supports the common GraphDECO / Brush layout
+//! and converts everything into [`GaussianSet`].
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Cursor, Read};
@@ -63,6 +68,8 @@ struct PlyHeader {
 
 #[derive(Clone, Debug, Default)]
 struct RowAccumulator {
+    // Values are accumulated property-by-property before being decoded into the canonical scene
+    // representation used by the rest of the app.
     position: Vec3,
     log_scale: Vec3,
     rotation_wxyz: [f32; 4],
@@ -99,6 +106,7 @@ pub fn load_gaussian_ply(path: impl AsRef<Path>) -> Result<GaussianSet, PlyLoadE
 
     match header.format {
         PlyFormat::Ascii => {
+            // ASCII is slower but convenient for tiny fixtures and hand-authored test cases.
             let content = std::str::from_utf8(&bytes[header.data_offset..])
                 .map_err(|err| PlyLoadError::Data(err.to_string()))?;
             for (row_index, line) in content
@@ -112,6 +120,7 @@ pub fn load_gaussian_ply(path: impl AsRef<Path>) -> Result<GaussianSet, PlyLoadE
             }
         }
         PlyFormat::BinaryLittleEndian => {
+            // Real scenes are usually stored in binary little-endian form.
             let mut cursor = Cursor::new(&bytes[header.data_offset..]);
             for row_index in 0..header.vertex_count {
                 let row = parse_binary_row(row_index, &mut cursor, &header.properties)?;
@@ -133,6 +142,8 @@ pub fn load_gaussian_ply(path: impl AsRef<Path>) -> Result<GaussianSet, PlyLoadE
 }
 
 fn parse_header(bytes: &[u8]) -> Result<PlyHeader, PlyLoadError> {
+    // We only care about the vertex element. That keeps the loader small and matches the actual
+    // Gaussian PLY files consumed by this repo.
     let header_end = bytes
         .windows("end_header\n".len())
         .position(|window| window == b"end_header\n")
@@ -323,6 +334,8 @@ fn read_scalar(cursor: &mut Cursor<&[u8]>, scalar_type: ScalarType) -> std::io::
 }
 
 fn apply_value(row: &mut RowAccumulator, property: &Property, value: f32) {
+    // Property names follow the de-facto GraphDECO / Brush naming conventions rather than a formal
+    // spec, so this mapping is intentionally explicit.
     match property.name.as_str() {
         "x" => row.position.x = value,
         "y" => row.position.y = value,
@@ -370,6 +383,7 @@ fn push_row(
     coeffs_per_channel: &mut usize,
     row: RowAccumulator,
 ) -> Result<(), PlyLoadError> {
+    // Decode one raw row into the canonical Gaussian parameterization used everywhere else.
     let quat = normalize_quat_or_identity(Quat::from_xyzw(
         row.rotation_wxyz[1],
         row.rotation_wxyz[2],
@@ -391,6 +405,8 @@ fn push_row(
     set.colors_dc.push(color_rgb);
 
     if !row.sh_rest.is_empty() || row.dc_coeffs.is_some() {
+        // SH coefficients are stored channel-major to match the Brush-style evaluation code used
+        // by both the CPU and GPU paths.
         let extra_coeffs = row.sh_rest.len() / 3;
         let row_coeffs_per_channel = extra_coeffs + 1;
         *coeffs_per_channel = (*coeffs_per_channel).max(row_coeffs_per_channel);
