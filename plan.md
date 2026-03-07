@@ -1531,3 +1531,12 @@ The most important conclusion from the latest runs is that the architecture is n
     - the task surface is smaller
     - Brush is touched less
     - the validation story is clearer for someone new to the repo
+
+- Added a first-run downloadable example flow:
+  - `pixi run download-bedroom-example`
+    - downloads `pablovela5620/supersplat-example/splat-bedroom.ply` into
+      `.artifacts/hf_assets/splat-bedroom.ply`
+  - `pixi run example-bedroom`
+    - depends on that download task and then launches the viewer on the downloaded PLY
+  - The download task now uses a visible `task-stamps/` output marker because Pixi output globs
+    were unreliable against hidden directories like `.artifacts/`.

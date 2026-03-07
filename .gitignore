@@ -3,6 +3,7 @@
 !.pixi/config.toml
 
 .artifacts/
+task-stamps/
 
 # Added by cargo
 

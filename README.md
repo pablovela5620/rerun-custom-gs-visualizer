@@ -65,6 +65,7 @@ Core tasks:
 
 ```bash
 pixi run example-chair
+pixi run example-bedroom
 pixi run validate-reference-strong
 pixi run view-ply -- /absolute/path/to/scene.ply
 pixi run view-ply-brush -- /absolute/path/to/scene.ply
@@ -80,6 +81,7 @@ pixi run clippy
 pixi run run-release
 pixi run bench-ply -- /absolute/path/to/scene.ply
 pixi run example-splat
+pixi run download-bedroom-example
 pixi run bench-reference
 pixi run compare-chair
 pixi run compare-chair-orbit
@@ -136,6 +138,16 @@ Launch the higher-quality chair reference export in this viewer:
 ```bash
 pixi run example-chair
 ```
+
+Launch the downloadable bedroom example from Hugging Face:
+
+```bash
+pixi run example-bedroom
+```
+
+That task depends on `download-bedroom-example`, which fetches
+`pablovela5620/supersplat-example/splat-bedroom.ply` on first use and then reuses the local copy
+from `.artifacts/hf_assets/splat-bedroom.ply`.
 
 Benchmark the current performance reference on this machine:
 

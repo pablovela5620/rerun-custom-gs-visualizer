@@ -32,6 +32,10 @@ cmd = "scripts/bench-ply.sh"
 [tasks.download-chair-reference]
 cmd = "hf download pablovela5620/splat-dataset viewer_references/brush_chair_30000steps.ply --repo-type dataset --revision main --local-dir .artifacts/hf_assets/viewer_references"
 
+[tasks.download-bedroom-example]
+cmd = "bash -lc 'if [ ! -f .artifacts/hf_assets/splat-bedroom.ply ]; then hf download pablovela5620/supersplat-example splat-bedroom.ply --repo-type dataset --revision main --local-dir .artifacts/hf_assets; fi; mkdir -p task-stamps; touch task-stamps/download-bedroom-example.stamp'"
+outputs = ["task-stamps/download-bedroom-example.stamp"]
+
 [tasks.example-splat]
 cmd = "cargo run --release --bin gsplat-rerun -- --ply examples/brush_mask_example_50steps.ply --camera-preset camera_presets/mask_example.json --wgpu-backend {% if pixi.is_osx %}metal{% else %}vulkan{% endif %}"
 
@@ -40,6 +44,10 @@ cmd = "cargo run --release --bin gsplat-rerun -- --ply examples/brush_mask_examp
 
 [tasks.example-chair]
 cmd = "cargo run --release --bin gsplat-rerun -- --ply examples/brush_chair_30000steps.ply --camera-preset camera_presets/chair_example.json --wgpu-backend {% if pixi.is_osx %}metal{% else %}vulkan{% endif %}"
+
+[tasks.example-bedroom]
+depends-on = ["download-bedroom-example"]
+cmd = "cargo run --release --bin gsplat-rerun -- --ply .artifacts/hf_assets/splat-bedroom.ply --wgpu-backend {% if pixi.is_osx %}metal{% else %}vulkan{% endif %}"
 
 [tasks.bench-reference]
 cmd = "cargo run --release --bin gsplat-rerun -- --ply examples/brush_chair_30000steps.ply --camera-preset camera_presets/chair_example.json --benchmark-seconds 6 --benchmark-warmup-seconds 1 --benchmark-json .artifacts/bench/chair_reference.json --wgpu-backend {% if pixi.is_osx %}metal{% else %}vulkan{% endif %}"
