@@ -80,9 +80,6 @@ cmd = "scripts/compare-chair-offscreen.sh"
 [tasks.check-example-chair]
 cmd = "scripts/check-example-chair.sh"
 
-[tasks.validate-reference-core]
-cmd = "python scripts/validate-reference.py"
-
 [tasks.validate-reference]
 depends-on = ["check-example-chair", "bench-reference", "compare-chair-offscreen", "compare-chair"]
 cmd = "python scripts/validate-reference.py"

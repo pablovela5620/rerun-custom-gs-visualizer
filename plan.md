@@ -1314,6 +1314,22 @@ The most important conclusion from the latest runs is that the architecture is n
 
 ## Latest update
 
+- Cleanup pass completed on the stable renderer path.
+  - Removed the abandoned live tile-raster shader stack and the old view-rect capture path.
+  - Simplified `src/gaussian_renderer.rs` to the code that actually runs today:
+    - CPU candidate selection
+    - GPU exact projection + SH shading
+    - GPU visibility compaction
+    - instanced splat draw
+  - Deleted the orphaned WGSL files and script paths that no longer participate in the stable
+    validation flow.
+  - The README now describes the stable mental model and the core commands first.
+  - Cleanup delta versus the previous kept stable checkpoint:
+    - `bench-reference`: `87.8 FPS -> 88.4 FPS`
+    - `compare-chair-offscreen`: unchanged at `MAE=0.490`, `PSNR=38.272 dB`
+    - `compare-chair`: unchanged at `live_single_mae=2.207`
+    - `compare-chair-orbit`: unchanged at `mean_mae=1.575`, `max_mae=2.207`
+
 - The live color/tone mismatch investigation is now grounded in a better measurement path.
   - `compare-chair` and `compare-chair-orbit` no longer rely on X11 window grabs for the Rerun
     side.

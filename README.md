@@ -7,7 +7,6 @@ Native Rust Gaussian splat viewer built on top of Rerun 0.30.0. V1 extends the b
 - One static GraphDECO/Brush-style Gaussian `.ply` file.
 - View-dependent SH shading up to degree 4 when coefficients are present.
 - Brush-style GPU exact projection, SH shading, and compaction on capable backends.
-- Brush-style tile-intersection prep stages are partially ported and kept in-tree for later activation.
 - CPU/instance fallback on constrained backends.
 - Separate debug overlay via built-in `Ellipsoids3D`.
 - Optional COLMAP sparse overlay from text `cameras.txt`, `images.txt`, and `points3D.txt`.
@@ -31,14 +30,14 @@ The loader converts every supported input format into a single `GaussianSet` mod
 - `f_dc_*` values are converted to RGB using the SH DC constant.
 - `f_rest_*` values are preserved and evaluated per visible splat using the same SH basis ordering Brush uses.
 
-At render time the custom visualizer queries `GaussianSplats3D` batches from the built-in spatial view, reads the live Spatial3D eye state and published view rect when available, then:
+At render time the custom visualizer queries `GaussianSplats3D` batches from the built-in spatial view, reads the live Spatial3D eye state when available, then:
 
 1. Builds a 3D covariance from quaternion plus anisotropic scale.
-2. On compute-capable backends, runs the exact GPU projection path, evaluates SH on GPU, and compacts visible splats for the live instance draw.
-3. Keeps Brush-aligned tile-intersection prep buffers available for staged renderer work, but does not currently switch the normal viewer over to the experimental live tile raster path.
+2. Uses the CPU to maintain a depth-sorted candidate list for the current camera.
+3. On compute-capable backends, runs exact GPU projection, evaluates SH on GPU, compacts visible splats, and draws the final instanced quads.
 4. On constrained backends, falls back to the CPU projection path.
 
-The live compute path is still structurally closer to Brush than the original CPU-only instanced-quad path, while staying inside Rerun's built-in `Spatial3DView`.
+The stable renderer path is intentionally small: one CPU selection stage, one compute projection/compaction stage, and one splat draw pass inside Rerun's built-in `Spatial3DView`.
 
 When the active `wgpu` backend does not support compute storage buffers for this renderer path, the app automatically falls back to the CPU projection path instead of failing at startup. This keeps the viewer usable on constrained EGL/GLES setups while preserving the compute path on capable Vulkan/Metal/DX12 backends.
 
@@ -53,7 +52,16 @@ pixi run example-chair
 
 Pixi will create the environment automatically on first use.
 
-Useful tasks:
+Core tasks:
+
+```bash
+pixi run example-chair
+pixi run validate-reference-strong
+pixi run view-ply -- /absolute/path/to/scene.ply
+pixi run view-ply-brush -- /absolute/path/to/scene.ply
+```
+
+Developer tasks:
 
 ```bash
 pixi run check
@@ -61,21 +69,17 @@ pixi run test
 pixi run fmt
 pixi run clippy
 pixi run run-release
-pixi run view-ply -- /absolute/path/to/scene.ply
 pixi run bench-ply -- /absolute/path/to/scene.ply
 pixi run download-chair-reference
 pixi run example-splat
-pixi run example-chair
 pixi run bench-reference
 pixi run compare-chair
 pixi run compare-chair-orbit
 pixi run compare-chair-offscreen
 pixi run check-example-chair
 pixi run validate-reference
-pixi run validate-reference-strong
 pixi run brush-build
 pixi run brush-train-chair
-pixi run view-ply-brush -- /absolute/path/to/scene.ply
 pixi run example-splat-brush
 pixi run example-chair-brush
 ```

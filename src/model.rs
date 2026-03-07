@@ -238,7 +238,6 @@ pub struct RenderStats {
     pub total_splats: usize,
     pub visible_splats: usize,
     pub drawn_splats: usize,
-    pub tile_intersections: usize,
     pub cache_hits: usize,
     pub cache_misses: usize,
     pub timings: FrameTimingStats,

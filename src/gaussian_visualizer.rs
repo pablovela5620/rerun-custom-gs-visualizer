@@ -138,16 +138,10 @@ impl VisualizerSystem for GaussianSplatVisualizer {
             let mut shared_state = shared.lock().unwrap();
             shared_state.stats.visible_splats = 0;
             shared_state.stats.drawn_splats = 0;
-            shared_state.stats.tile_intersections = 0;
             shared_state.stats.cache_hits = 0;
             shared_state.stats.cache_misses = 0;
             shared_state.stats.timings = FrameTimingStats::default();
             return Ok(VisualizerExecutionOutput::default());
-        }
-
-        {
-            let mut shared_state = shared.lock().unwrap();
-            shared_state.stats.tile_intersections = 0;
         }
 
         let mut output = VisualizerExecutionOutput::default();
@@ -688,10 +682,7 @@ fn camera_from_spatial_view_state(
     ctx: &ViewContext<'_>,
     query: &ViewQuery<'_>,
 ) -> Option<CameraApproximation> {
-    let spatial_view_state = ctx
-        .view_state
-        .as_any()
-        .downcast_ref::<SpatialViewState>()?;
+    let spatial_view_state = ctx.view_state.as_any().downcast_ref::<SpatialViewState>()?;
     let eye = spatial_view_state.state_3d.eye_state.last_eye?;
     let vertical_fov = eye.fov_y?;
     let viewport_size_px = published_viewport_size_px(ctx, query)?;
