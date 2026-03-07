@@ -210,14 +210,12 @@ impl GsplatApp {
         args: CliArgs,
     ) -> anyhow::Result<Self> {
         viewer.add_log_receiver(receiver);
-        send_startup_blueprint(
-            &recording,
-            args.camera_preset
-                .as_deref()
-                .map(CameraPreset::load)
-                .transpose()?
-                .as_ref(),
-        )?;
+        let startup_camera_preset = args
+            .camera_preset
+            .as_deref()
+            .map(CameraPreset::load)
+            .transpose()?;
+        send_startup_blueprint(&recording, startup_camera_preset.as_ref())?;
 
         if let Some(max_splats) = args.max_splats {
             SHARED_RENDER_STATE

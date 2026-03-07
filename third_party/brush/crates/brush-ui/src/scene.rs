@@ -84,6 +84,10 @@ pub struct ScenePanel {
     #[serde(skip)]
     pub(crate) last_draw: Option<Instant>,
     #[serde(skip)]
+    show_fps_overlay: bool,
+    #[serde(skip)]
+    smoothed_fps: f32,
+    #[serde(skip)]
     has_splats: bool,
     #[serde(skip)]
     splats_dirty: bool,
@@ -124,6 +128,13 @@ pub struct ScenePanel {
 }
 
 impl ScenePanel {
+    pub fn set_show_fps_overlay(&mut self, enabled: bool) {
+        self.show_fps_overlay = enabled;
+        if !enabled {
+            self.smoothed_fps = 0.0;
+        }
+    }
+
     fn draw_load_buttons(&mut self, ui: &mut egui::Ui) -> Option<DataSource> {
         let button_height = 28.0;
         let button_color = Color32::from_rgb(70, 130, 180);
@@ -268,6 +279,30 @@ impl ScenePanel {
                         });
                 });
         }
+    }
+
+    fn draw_fps_overlay(&self, ui: &egui::Ui, rect: Rect) {
+        if !self.show_fps_overlay || self.smoothed_fps <= 0.0 {
+            return;
+        }
+
+        let id = ui.auto_id_with("fps_overlay");
+        egui::Area::new(id)
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(rect.min.x + 10.0, rect.min.y + 10.0))
+            .show(ui.ctx(), |ui| {
+                Frame::new()
+                    .fill(egui::Color32::from_rgba_premultiplied(0, 0, 0, 180))
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!("FPS {:.1}", self.smoothed_fps))
+                                .monospace()
+                                .color(Color32::WHITE),
+                        );
+                    });
+            });
     }
 
     fn draw_warnings_popup(&mut self, ui: &mut egui::Ui, popup_id: egui::Id) {
@@ -821,6 +856,14 @@ impl AppPane for ScenePanel {
         let cur_time = Instant::now();
         let delta_time = self.last_draw.map_or(0.0, |t| t.elapsed().as_secs_f32());
         self.last_draw = Some(cur_time);
+        if delta_time > 1e-4 {
+            let instant_fps = 1.0 / delta_time;
+            self.smoothed_fps = if self.smoothed_fps > 0.0 {
+                self.smoothed_fps * 0.85 + instant_fps * 0.15
+            } else {
+                instant_fps
+            };
+        }
 
         // Empty scene, nothing to show - show load buttons
         let show_welcome = !process.is_training()
@@ -971,6 +1014,7 @@ impl AppPane for ScenePanel {
             if interactive {
                 self.draw_play_pause(ui, rect);
             }
+            self.draw_fps_overlay(ui, rect);
         }
 
         // Draw settings popup if loading (at end so it draws over everything)

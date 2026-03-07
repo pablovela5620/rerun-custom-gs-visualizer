@@ -265,6 +265,7 @@ impl App {
         cc: &eframe::CreationContext,
         init_process: Option<brush_process::RunningProcess>,
         startup_camera: Option<StartupCameraPreset>,
+        show_fps_overlay: bool,
     ) -> Self {
         let state = cc
             .wgpu_render_state
@@ -301,6 +302,9 @@ impl App {
         for (_, tile) in tree.tiles.iter_mut() {
             if let egui_tiles::Tile::Pane(pane) = tile {
                 pane.get_mut().as_pane_mut().init(state);
+                if let Pane::Scene(scene) = &mut *pane.get_mut() {
+                    scene.set_show_fps_overlay(show_fps_overlay);
+                }
             }
         }
 

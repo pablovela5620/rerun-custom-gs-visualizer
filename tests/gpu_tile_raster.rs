@@ -253,7 +253,9 @@ async fn gaussian_tile_raster_shader_draws_center_brighter_than_edges() {
             layout: wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(
-                    NonZeroU32::new(padded_bytes_per_row).expect("nonzero bytes_per_row").into(),
+                    NonZeroU32::new(padded_bytes_per_row)
+                        .expect("nonzero bytes_per_row")
+                        .into(),
                 ),
                 rows_per_image: Some(NonZeroU32::new(16).expect("nonzero rows").into()),
             },
@@ -270,15 +272,26 @@ async fn gaussian_tile_raster_shader_draws_center_brighter_than_edges() {
 
     let pixel = |x: usize, y: usize| -> [u8; 4] {
         let base = y * padded_bytes_per_row as usize + x * 4;
-        [bytes[base], bytes[base + 1], bytes[base + 2], bytes[base + 3]]
+        [
+            bytes[base],
+            bytes[base + 1],
+            bytes[base + 2],
+            bytes[base + 3],
+        ]
     };
 
     let center = pixel(8, 8);
     let edge = pixel(8, 1);
     let corner = pixel(0, 0);
 
-    assert!(center[0] > edge[0], "center red should exceed edge red: {center:?} vs {edge:?}");
-    assert!(edge[0] >= corner[0], "edge red should be at least corner red: {edge:?} vs {corner:?}");
+    assert!(
+        center[0] > edge[0],
+        "center red should exceed edge red: {center:?} vs {edge:?}"
+    );
+    assert!(
+        edge[0] >= corner[0],
+        "edge red should be at least corner red: {edge:?} vs {corner:?}"
+    );
     assert!(center[3] > 0, "center alpha should be nonzero: {center:?}");
 }
 
@@ -435,7 +448,9 @@ async fn gaussian_tile_raster_shader_handles_multiple_batches_in_one_tile() {
             layout: wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(
-                    NonZeroU32::new(padded_bytes_per_row).expect("nonzero bytes_per_row").into(),
+                    NonZeroU32::new(padded_bytes_per_row)
+                        .expect("nonzero bytes_per_row")
+                        .into(),
                 ),
                 rows_per_image: Some(NonZeroU32::new(16).expect("nonzero rows").into()),
             },
@@ -452,7 +467,12 @@ async fn gaussian_tile_raster_shader_handles_multiple_batches_in_one_tile() {
 
     let pixel = |x: usize, y: usize| -> [u8; 4] {
         let base = y * padded_bytes_per_row as usize + x * 4;
-        [bytes[base], bytes[base + 1], bytes[base + 2], bytes[base + 3]]
+        [
+            bytes[base],
+            bytes[base + 1],
+            bytes[base + 2],
+            bytes[base + 3],
+        ]
     };
 
     let center = pixel(8, 8);

@@ -1484,3 +1484,50 @@ The most important conclusion from the latest runs is that the architecture is n
 - Current acceptance state on this branch:
   - `pixi run validate-reference-strong` passes end-to-end on Linux/RTX 5090.
   - This is the branch checkpoint to treat as the working full live-raster port.
+
+- Brush static-FPS benchmark finding:
+  - Added `pixi run bench-reference-brush`, which benchmarks the vendored Brush viewer on the same
+    chair preset without changing Brush’s renderer behavior.
+  - Result on a static chair view: `observed_fps=0.0`.
+  - This is not a Brush failure. Brush stops re-rendering once the image is stable, so a static
+    viewer FPS comparison is not meaningful there.
+  - The useful apples-to-apples remaining perf comparison is a moving-camera benchmark
+    (for example a scripted orbit) on both Brush and Rerun, not a static-camera benchmark.
+
+- Moving-camera benchmark result:
+  - Added:
+    - `pixi run bench-reference-orbit`
+    - `pixi run bench-reference-orbit-brush`
+    - `pixi run compare-bench-reference-orbit`
+  - The orbit benchmark uses the same `chair_example.json` base pose and rotates one full
+    revolution during the 6s benchmark window.
+  - Current Linux/RTX 5090 result:
+    - Rerun live orbit benchmark: `85.4 FPS`
+    - Brush live orbit benchmark: `745.0 FPS`
+    - Ratio: `0.115x`
+  - Conclusion:
+    - Quality parity is in good shape for this branch.
+    - Performance parity is not there yet.
+    - The main remaining work, if performance parity is still the goal, is to close the live orbit
+      renderer gap rather than adding more quality tooling.
+
+- Manual Brush FPS inspection:
+  - Added an opt-in Brush GUI overlay behind `--show-fps-overlay`.
+  - Pixi task: `pixi run example-chair-brush-fps`
+  - Normal Brush viewer tasks remain unchanged, so Brush still behaves as the oracle by default.
+
+- Cleanup pass after validating the live-raster branch:
+  - Removed the custom Brush benchmark binary and the orbit benchmark pair tasks.
+  - Reason:
+    - they were not apples-to-apples with the Rerun benchmark
+    - they required more invasive Brush changes than the repo should carry
+    - the opt-in Brush FPS overlay is enough for manual side-by-side checks
+  - Kept:
+    - `bench-reference` for the stable Rerun reference
+    - `compare-chair-offscreen` as the hard renderer oracle
+    - `compare-chair` and `compare-chair-orbit` as live smoke gates
+    - `example-chair-brush-fps` as the optional manual Brush comparison tool
+  - Result:
+    - the task surface is smaller
+    - Brush is touched less
+    - the validation story is clearer for someone new to the repo

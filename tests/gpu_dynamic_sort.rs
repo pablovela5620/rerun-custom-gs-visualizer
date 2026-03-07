@@ -381,8 +381,12 @@ fn run_dynamic_sort(
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("gaussian_dynamic_sort_test_readback_encoder"),
     });
-    let out_keys_readback =
-        readback_buffer(device, &mut encoder, final_keys, std::mem::size_of_val(keys));
+    let out_keys_readback = readback_buffer(
+        device,
+        &mut encoder,
+        final_keys,
+        std::mem::size_of_val(keys),
+    );
     let out_values_readback = readback_buffer(
         device,
         &mut encoder,

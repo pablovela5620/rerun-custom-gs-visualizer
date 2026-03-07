@@ -109,6 +109,7 @@ fn main() -> Result<(), anyhow::Error> {
                             cc,
                             init_process,
                             startup_camera.clone(),
+                            args.show_fps_overlay,
                         )))
                     }),
                 )?;
@@ -140,9 +141,11 @@ fn load_camera_preset(path: &Path) -> Result<StartupCameraPreset, anyhow::Error>
     let contents = std::fs::read_to_string(path)
         .map_err(anyhow::Error::from)
         .map_err(|err| anyhow::anyhow!("failed to read camera preset {}: {err}", path.display()))?;
-    let preset: CameraPresetFile = serde_json::from_str(&contents).map_err(anyhow::Error::from).map_err(
-        |err| anyhow::anyhow!("failed to parse camera preset {}: {err}", path.display()),
-    )?;
+    let preset: CameraPresetFile = serde_json::from_str(&contents)
+        .map_err(anyhow::Error::from)
+        .map_err(|err| {
+            anyhow::anyhow!("failed to parse camera preset {}: {err}", path.display())
+        })?;
 
     let position = Vec3::from_array(preset.position);
     let look_target = Vec3::from_array(preset.look_target);

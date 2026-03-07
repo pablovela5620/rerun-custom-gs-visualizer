@@ -193,9 +193,15 @@ mod tests {
     #[test]
     fn tile_projected_splat_layout_matches_wgsl_storage_stride() {
         assert_eq!(std::mem::offset_of!(TileProjectedSplat, xy_px), 0);
-        assert_eq!(std::mem::offset_of!(TileProjectedSplat, conic_xyy_opacity), 16);
+        assert_eq!(
+            std::mem::offset_of!(TileProjectedSplat, conic_xyy_opacity),
+            16
+        );
         assert_eq!(std::mem::offset_of!(TileProjectedSplat, color_rgba), 32);
-        assert_eq!(std::mem::offset_of!(TileProjectedSplat, tile_bbox_min_max), 48);
+        assert_eq!(
+            std::mem::offset_of!(TileProjectedSplat, tile_bbox_min_max),
+            48
+        );
         assert_eq!(std::mem::size_of::<TileProjectedSplat>(), 64);
     }
 
@@ -268,6 +274,8 @@ pub struct GaussianRenderer {
     batch_cache: Mutex<HashMap<String, CachedBatchResources>>,
 }
 
+// These handles are retained so the GPU resources and bind group layouts stay alive for the
+// lifetime of cached compute batches, even when not every field is read after construction.
 #[allow(dead_code)]
 struct ComputePipelines {
     project_bind_group_layout: Arc<wgpu::BindGroupLayout>,
@@ -338,6 +346,9 @@ struct CachedBatchResources {
     compute: Option<CachedComputeResources>,
 }
 
+// Like `ComputePipelines`, many of these resources are lifetime anchors for cached bind groups and
+// intermediate buffers. Keeping them together makes the active Brush-style compute path easier to
+// audit, even though not every field is read on every frame.
 #[allow(dead_code)]
 struct CachedComputeResources {
     project_uniform_buffer: Arc<wgpu::Buffer>,
@@ -635,9 +646,12 @@ impl GaussianRenderer {
         // The stable quad path keeps candidates in back-to-front order for fixed-function alpha
         // blending. The tile raster path follows Brush's front-to-back transmittance model, so
         // the GPU-visible list needs the inverse ordering here.
-        compute
-            .cpu_indices
-            .extend(visible_indices.iter().rev().map(|visible| visible.splat_index));
+        compute.cpu_indices.extend(
+            visible_indices
+                .iter()
+                .rev()
+                .map(|visible| visible.splat_index),
+        );
         ctx.queue.write_buffer(
             &compute.index_buffer,
             0,
@@ -707,11 +721,8 @@ impl GaussianRenderer {
                 total_keys_unused: 0,
                 _pad: [0; 2],
             };
-            ctx.queue.write_buffer(
-                &sort_uniform_buffer,
-                0,
-                bytemuck::bytes_of(&sort_uniform),
-            );
+            ctx.queue
+                .write_buffer(&sort_uniform_buffer, 0, bytemuck::bytes_of(&sort_uniform));
 
             let use_primary_as_source = pass_index % 2 == 0;
             let (src_keys_buffer, src_values_buffer, dst_keys_buffer, dst_values_buffer, suffix) =
@@ -826,7 +837,9 @@ impl GaussianRenderer {
 
         {
             let mut encoder = ctx.active_frame.before_view_builder_encoder.lock();
-            encoder.get().clear_buffer(&compute.tile_offsets_buffer, 0, None);
+            encoder
+                .get()
+                .clear_buffer(&compute.tile_offsets_buffer, 0, None);
             let tile_offset_elements = (compute.intersection_capacity.max(1)) as u32;
             let (tile_offset_x, tile_offset_y) = dispatch_grid_1d(
                 tile_offset_elements,
@@ -1144,36 +1157,46 @@ impl GaussianRenderer {
             &ctx.device,
             &format!("{label}::tile_id_from_isect"),
             intersection_capacity * std::mem::size_of::<u32>(),
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
         ));
         let compact_gid_from_isect_buffer = Arc::new(create_sized_buffer(
             &ctx.device,
             &format!("{label}::compact_gid_from_isect"),
             intersection_capacity * std::mem::size_of::<u32>(),
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
         ));
         let sort_keys_buffer = Arc::new(create_sized_buffer(
             &ctx.device,
             &format!("{label}::sort_keys"),
             intersection_capacity * std::mem::size_of::<u32>(),
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
         ));
         let sorted_indices_alt_buffer = Arc::new(create_sized_buffer(
             &ctx.device,
             &format!("{label}::sorted_indices_alt"),
             intersection_capacity * std::mem::size_of::<u32>(),
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
         ));
-        let sort_workgroup_count = intersection_capacity.div_ceil(SORT_BLOCK_SIZE as usize).max(1);
+        let sort_workgroup_count = intersection_capacity
+            .div_ceil(SORT_BLOCK_SIZE as usize)
+            .max(1);
         let sort_counts_buffer = Arc::new(create_sized_buffer(
             &ctx.device,
             &format!("{label}::sort_counts"),
             sort_workgroup_count * SORT_BIN_COUNT as usize * std::mem::size_of::<u32>(),
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         ));
-        let sort_reduce_workgroup_count =
-            (sort_workgroup_count.div_ceil(SORT_BLOCK_SIZE as usize) * SORT_BIN_COUNT as usize)
-                .max(1);
+        let sort_reduce_workgroup_count = (sort_workgroup_count.div_ceil(SORT_BLOCK_SIZE as usize)
+            * SORT_BIN_COUNT as usize)
+            .max(1);
         let sort_reduced_buffer = Arc::new(create_sized_buffer(
             &ctx.device,
             &format!("{label}::sort_reduced"),
@@ -1194,8 +1217,11 @@ impl GaussianRenderer {
             mapped_at_creation: false,
         }));
         let raster_extent = glam::uvec2(1, 1);
-        let (raster_texture, raster_texture_view) =
-            create_raster_texture(&ctx.device, &format!("{label}::raster_color"), raster_extent);
+        let (raster_texture, raster_texture_view) = create_raster_texture(
+            &ctx.device,
+            &format!("{label}::raster_color"),
+            raster_extent,
+        );
 
         let project_bind_group = Arc::new(self.create_project_bind_group(
             ctx,
@@ -1260,15 +1286,14 @@ impl GaussianRenderer {
                 &num_intersections_buffer,
                 "dynamic_sort_count_bind_group_alt",
             ));
-        let dynamic_sort_reduce_bind_group =
-            Arc::new(self.create_dynamic_sort_reduce_bind_group(
-                ctx,
-                label,
-                &sort_counts_buffer,
-                &sort_reduced_buffer,
-                &sort_uniform_buffer,
-                &num_intersections_buffer,
-            ));
+        let dynamic_sort_reduce_bind_group = Arc::new(self.create_dynamic_sort_reduce_bind_group(
+            ctx,
+            label,
+            &sort_counts_buffer,
+            &sort_reduced_buffer,
+            &sort_uniform_buffer,
+            &num_intersections_buffer,
+        ));
         let dynamic_sort_scan_bind_group = Arc::new(self.create_dynamic_sort_scan_bind_group(
             ctx,
             label,
@@ -1934,8 +1959,11 @@ impl GaussianRenderer {
 
         if compute.raster_extent != raster_extent {
             compute.raster_extent = raster_extent;
-            let (raster_texture, raster_texture_view) =
-                create_raster_texture(&ctx.device, &format!("{label}::raster_color"), raster_extent);
+            let (raster_texture, raster_texture_view) = create_raster_texture(
+                &ctx.device,
+                &format!("{label}::raster_color"),
+                raster_extent,
+            );
             compute.raster_texture = raster_texture;
             compute.raster_texture_view = raster_texture_view;
             changed = true;
@@ -2046,8 +2074,10 @@ impl GaussianRenderer {
                         | wgpu::BufferUsages::COPY_DST
                         | wgpu::BufferUsages::COPY_SRC,
                 ));
-                let sort_workgroup_count =
-                    compute.intersection_capacity.div_ceil(SORT_BLOCK_SIZE as usize).max(1);
+                let sort_workgroup_count = compute
+                    .intersection_capacity
+                    .div_ceil(SORT_BLOCK_SIZE as usize)
+                    .max(1);
                 compute.sort_workgroup_count = sort_workgroup_count as u32;
                 let sort_reduce_workgroup_count = (sort_workgroup_count
                     .div_ceil(SORT_BLOCK_SIZE as usize)
@@ -2057,9 +2087,7 @@ impl GaussianRenderer {
                 compute.sort_counts_buffer = Arc::new(create_sized_buffer(
                     &ctx.device,
                     &format!("{label}::sort_counts"),
-                    sort_workgroup_count
-                        * SORT_BIN_COUNT as usize
-                        * std::mem::size_of::<u32>(),
+                    sort_workgroup_count * SORT_BIN_COUNT as usize * std::mem::size_of::<u32>(),
                     wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 ));
                 compute.sort_reduced_buffer = Arc::new(create_sized_buffer(
@@ -2138,7 +2166,8 @@ impl Renderer for GaussianRenderer {
                             has_dynamic_offset: false,
                             min_binding_size: std::num::NonZeroU64::new(std::mem::size_of::<
                                 gpu_data::RasterUniformBuffer,
-                            >()
+                            >(
+                            )
                                 as u64),
                         },
                         count: None,
@@ -2217,10 +2246,10 @@ impl Renderer for GaussianRenderer {
                 false,
             ),
         };
-        let render_pipeline_tile = ctx.gpu_resources.render_pipelines.get_or_create(
-            ctx,
-            &tile_pipeline_desc,
-        );
+        let render_pipeline_tile = ctx
+            .gpu_resources
+            .render_pipelines
+            .get_or_create(ctx, &tile_pipeline_desc);
 
         let storage_limit = ctx.device.limits().max_storage_buffers_per_shader_stage;
         let requested_renderer_path = *REQUESTED_RENDERER_PREFERENCE.lock().unwrap();
@@ -2281,14 +2310,14 @@ impl Renderer for GaussianRenderer {
                             "../shader/gaussian_tile_offsets.wgsl"
                         ))),
                     });
-            let rasterize_shader =
-                ctx.device
-                    .create_shader_module(wgpu::ShaderModuleDescriptor {
-                        label: Some("GaussianRenderer::rasterize_compute"),
-                        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!(
-                            "../shader/gaussian_raster_tiles.wgsl"
-                        ))),
-                    });
+            let rasterize_shader = ctx
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("GaussianRenderer::rasterize_compute"),
+                    source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!(
+                        "../shader/gaussian_raster_tiles.wgsl"
+                    ))),
+                });
             let project_bind_group_layout = Arc::new(ctx.device.create_bind_group_layout(
                 &wgpu::BindGroupLayoutDescriptor {
                     label: Some("GaussianRenderer::project_bind_group_layout"),
@@ -2630,7 +2659,9 @@ impl Renderer for GaussianRenderer {
                             pass.draw(0..6, 0..*instance_count);
                         }
                     }
-                    GaussianBatchPayload::RasterBlit { composite_bind_group } => {
+                    GaussianBatchPayload::RasterBlit {
+                        composite_bind_group,
+                    } => {
                         if phase != re_renderer::DrawPhase::Transparent {
                             continue;
                         }

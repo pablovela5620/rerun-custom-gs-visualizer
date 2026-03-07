@@ -114,7 +114,7 @@ impl EmbeddedApp {
                     wgpu_options,
                     ..Default::default()
                 },
-                Box::new(|cc| Ok(Box::new(App::new(cc, None, None)))),
+                Box::new(|cc| Ok(Box::new(App::new(cc, None, None, false)))),
             )
             .await
             .map_err(|e| JsValue::from_str(&format!("Failed to start eframe: {e:?}")))?;

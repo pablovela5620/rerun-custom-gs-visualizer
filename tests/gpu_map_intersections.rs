@@ -194,19 +194,18 @@ async fn gaussian_map_intersections_outputs_expected_tile_ids() {
     let compact_gids_readback = readback_buffer(&device, &mut encoder, &compact_gids, 2 * 4);
     queue.submit(Some(encoder.finish()));
 
-    let tile_ids: Vec<u32> = bytemuck::cast_slice(&read_buffer_blocking(&device, &tile_ids_readback))
-        .iter()
-        .copied()
-        .take(2)
-        .collect();
-    let compact_gids: Vec<u32> = bytemuck::cast_slice(&read_buffer_blocking(
-        &device,
-        &compact_gids_readback,
-    ))
-    .iter()
-    .copied()
-    .take(2)
-    .collect();
+    let tile_ids: Vec<u32> =
+        bytemuck::cast_slice(&read_buffer_blocking(&device, &tile_ids_readback))
+            .iter()
+            .copied()
+            .take(2)
+            .collect();
+    let compact_gids: Vec<u32> =
+        bytemuck::cast_slice(&read_buffer_blocking(&device, &compact_gids_readback))
+            .iter()
+            .copied()
+            .take(2)
+            .collect();
 
     assert_eq!(tile_ids, vec![0, 1]);
     assert_eq!(compact_gids, vec![0, 1]);
@@ -343,19 +342,18 @@ async fn gaussian_map_intersections_applies_block_prefix_offsets() {
         readback_buffer(&device, &mut encoder, &compact_gids, selected as usize * 4);
     queue.submit(Some(encoder.finish()));
 
-    let tile_ids: Vec<u32> = bytemuck::cast_slice(&read_buffer_blocking(&device, &tile_ids_readback))
-        .iter()
-        .copied()
-        .take(selected as usize)
-        .collect();
-    let compact_gids: Vec<u32> = bytemuck::cast_slice(&read_buffer_blocking(
-        &device,
-        &compact_gids_readback,
-    ))
-    .iter()
-    .copied()
-    .take(selected as usize)
-    .collect();
+    let tile_ids: Vec<u32> =
+        bytemuck::cast_slice(&read_buffer_blocking(&device, &tile_ids_readback))
+            .iter()
+            .copied()
+            .take(selected as usize)
+            .collect();
+    let compact_gids: Vec<u32> =
+        bytemuck::cast_slice(&read_buffer_blocking(&device, &compact_gids_readback))
+            .iter()
+            .copied()
+            .take(selected as usize)
+            .collect();
 
     assert!(tile_ids.iter().all(|tile_id| *tile_id == 0));
     assert_eq!(compact_gids[0], 0);

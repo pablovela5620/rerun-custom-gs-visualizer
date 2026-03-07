@@ -79,18 +79,17 @@ pixi run fmt
 pixi run clippy
 pixi run run-release
 pixi run bench-ply -- /absolute/path/to/scene.ply
-pixi run download-chair-reference
 pixi run example-splat
 pixi run bench-reference
 pixi run compare-chair
 pixi run compare-chair-orbit
 pixi run compare-chair-offscreen
 pixi run check-example-chair
-pixi run validate-reference
-pixi run brush-build
-pixi run brush-train-chair
 pixi run example-splat-brush
 pixi run example-chair-brush
+pixi run example-chair-brush-fps
+pixi run validate-reference
+pixi run validate-reference-strong
 ```
 
 ## Build and run
@@ -155,6 +154,14 @@ pixi run example-chair-brush
 ```
 
 Both `example-chair` tasks use `camera_presets/chair_example.json` for the same reason.
+
+If you want a temporary live FPS readout in Brush’s GUI for manual comparison, use:
+
+```bash
+pixi run example-chair-brush-fps
+```
+
+That overlay is opt-in; normal Brush tasks stay unchanged.
 
 Capture the shared chair preset in Rerun CPU mode and Rerun compute mode, crop the exact Spatial3D viewport, and compare those cropped live outputs against a size-matched Brush offscreen render:
 

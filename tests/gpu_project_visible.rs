@@ -220,18 +220,30 @@ async fn gaussian_project_shader_projects_centered_splat() {
         pass.dispatch_workgroups(1, 1, 1);
     }
 
-    let instance_readback =
-        readback_buffer(&device, &mut encoder, &output_instances, std::mem::size_of::<InstanceData>());
-    let visibility_readback =
-        readback_buffer(&device, &mut encoder, &visibility_flags, std::mem::size_of::<u32>());
+    let instance_readback = readback_buffer(
+        &device,
+        &mut encoder,
+        &output_instances,
+        std::mem::size_of::<InstanceData>(),
+    );
+    let visibility_readback = readback_buffer(
+        &device,
+        &mut encoder,
+        &visibility_flags,
+        std::mem::size_of::<u32>(),
+    );
     let tile_readback = readback_buffer(
         &device,
         &mut encoder,
         &projected_tile_splats,
         std::mem::size_of::<ProjectedTileSplat>(),
     );
-    let hit_count_readback =
-        readback_buffer(&device, &mut encoder, &hit_counts, std::mem::size_of::<u32>());
+    let hit_count_readback = readback_buffer(
+        &device,
+        &mut encoder,
+        &hit_counts,
+        std::mem::size_of::<u32>(),
+    );
     queue.submit(Some(encoder.finish()));
 
     let visibility: Vec<u32> =

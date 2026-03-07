@@ -37,6 +37,13 @@ pub struct Cli {
     #[arg(long, value_name = "PATH")]
     pub camera_preset: Option<PathBuf>,
 
+    #[arg(
+        long,
+        default_value_t = false,
+        help = "Show a live FPS overlay in the viewer"
+    )]
+    pub show_fps_overlay: bool,
+
     #[clap(flatten)]
     pub train_stream: TrainStreamConfig,
 }
