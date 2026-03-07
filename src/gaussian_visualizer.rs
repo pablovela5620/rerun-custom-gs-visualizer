@@ -147,6 +147,7 @@ impl VisualizerSystem for GaussianSplatVisualizer {
         let mut output = VisualizerExecutionOutput::default();
         let transforms = context_systems.get::<TransformTreeContext>(&output)?;
         let mut draw_data = GaussianDrawData::new(ctx.render_ctx());
+        let mut extra_draw_data = Vec::new();
         let use_gpu_projection = draw_data.uses_compute_projection(ctx.render_ctx());
         let mut visible_splats = 0usize;
         let mut drawn_splats = 0usize;
@@ -255,7 +256,7 @@ impl VisualizerSystem for GaussianSplatVisualizer {
 
             visible_splats += cache_entry.visible_before_cap;
             drawn_splats += cache_entry.visible_indices.len();
-            timings.upload_ms += draw_data.add_batch(
+            let submission = draw_data.add_batch(
                 ctx.render_ctx(),
                 &batch_label,
                 &controls,
@@ -264,6 +265,10 @@ impl VisualizerSystem for GaussianSplatVisualizer {
                 &cache_entry.visible_indices,
                 cache_entry.farthest_depth,
             );
+            timings.upload_ms += submission.upload_ms;
+            if let Some(extra) = submission.extra_draw_data {
+                extra_draw_data.push(extra);
+            }
             active_batches.push(batch_label);
         }
 
@@ -281,6 +286,7 @@ impl VisualizerSystem for GaussianSplatVisualizer {
         }
 
         output.draw_data = vec![draw_data.into()];
+        output.draw_data.extend(extra_draw_data);
         Ok(output)
     }
 }

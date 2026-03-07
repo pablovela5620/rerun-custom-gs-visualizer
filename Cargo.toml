@@ -38,3 +38,4 @@ tokio = { version = "1.50", features = ["macros", "rt-multi-thread"] }
 approx = "0.5"
 naga = { version = "27.0.3", features = ["wgsl-in"] }
 tempfile = "3.20"
+wgpu = "27.0.1"

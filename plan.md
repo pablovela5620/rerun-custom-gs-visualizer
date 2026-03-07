@@ -1400,3 +1400,87 @@ The most important conclusion from the latest runs is that the architecture is n
     - `pixi run compare-chair-offscreen`
     - `pixi run compare-chair-orbit`
     - `pixi run validate-reference-strong`
+
+## Brush live raster port branch
+
+- The `brush-live-raster-port` branch now has the Brush-style live raster path active again.
+  - Active hot path:
+    - CPU coarse candidate cull
+    - GPU exact projection
+    - GPU tile-hit count scan
+    - GPU intersection map
+    - GPU radix sort by tile
+    - GPU tile offsets
+    - GPU tile raster into a texture
+    - fullscreen composite into the Rerun Spatial3D view
+
+- The two bugs that were blocking the live path were not subtle quality issues; they were real
+  integration bugs.
+  - `gaussian_map_intersections.wgsl` was using block-local exclusive offsets as if they were
+    global offsets.
+    - This only shows up once the selected splat count exceeds a scan block.
+    - The chair scene does that immediately.
+    - Fix: add the scanned block-prefix buffer to the map stage and compute
+      `base_isect_id = local_offset + block_prefix`.
+    - Regression coverage:
+      - `tests/gpu_map_intersections.rs`
+      - `gaussian_map_intersections_applies_block_prefix_offsets`
+  - The live tile path and the stable instance path were not using the same screen-space Y
+    convention.
+    - The result was an upright CPU chair and an upside-down GPU tile chair.
+    - Fix: convert the projected tile splat data into raster-texture coordinates before tile bbox
+      generation and tile rasterization.
+
+- New stage-level coverage now protects the live path.
+  - `tests/gpu_project_visible.rs`
+    - projection shader smoke
+  - `tests/gpu_map_intersections.rs`
+    - exact tile-id mapping
+    - block-prefix offset regression
+  - `tests/gpu_dynamic_sort.rs`
+    - stable radix ordering across multiple workgroups
+  - `tests/gpu_tile_raster.rs`
+    - center-vs-edge raster sanity
+    - multi-batch single-tile accumulation sanity
+
+- Current kept numbers for the active live Brush-style raster path:
+  - `pixi run check-example-chair`
+    - passes
+    - `mean_luma=0.0794`
+  - standalone `pixi run bench-reference`
+    - `renderer_path=compute`
+    - `observed_fps=90.60`
+    - `cpu_submit_fps_estimate=106.96`
+  - `pixi run validate-reference-strong` benchmark snapshot
+    - `renderer_path=compute`
+    - `observed_fps=81.60`
+    - still above the `75 FPS` acceptance floor
+  - `pixi run compare-chair-offscreen`
+    - `MAE=0.490`
+    - `PSNR=38.272 dB`
+  - `pixi run compare-chair`
+    - `rerun_compute_view_vs_brush_offscreen cropped MAE=2.340`
+    - `rerun_compute_view_vs_rerun_cpu_view cropped MAE=2.847`
+  - `pixi run compare-chair-orbit`
+    - `live_rerun_compute_view_vs_brush_offscreen mean_mae=1.873`
+    - `live_rerun_compute_view_vs_brush_offscreen max_mae=2.518`
+    - `offscreen_rerun_vs_brush_offscreen mean_mae=0.521`
+    - `offscreen_rerun_vs_brush_offscreen max_mae=0.647`
+    - `offscreen_rerun_vs_brush_offscreen mean_psnr=37.049 dB`
+
+- Delta versus the last stable instance-renderer baseline:
+  - `bench-reference`
+    - `88.4 FPS -> 90.6 FPS`
+  - `compare-chair`
+    - `live_single_mae 2.207 -> 2.340`
+    - slightly worse live single-frame parity, but still inside the strong validation gate
+  - `compare-chair-orbit`
+    - `mean_mae 1.575 -> 1.873`
+    - `max_mae 2.207 -> 2.518`
+    - still inside the strong validation gate
+  - Net: the live Brush-style tile path is now both faster and still within the accepted parity
+    thresholds on this machine.
+
+- Current acceptance state on this branch:
+  - `pixi run validate-reference-strong` passes end-to-end on Linux/RTX 5090.
+  - This is the branch checkpoint to treat as the working full live-raster port.

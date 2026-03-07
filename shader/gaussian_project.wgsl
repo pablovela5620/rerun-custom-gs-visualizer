@@ -21,6 +21,13 @@ struct InstanceData {
     color_opacity: vec4f,
 };
 
+struct ProjectedTileSplat {
+    xy_px: vec2f,
+    conic_xyy_opacity: vec4f,
+    color_rgba: vec4f,
+    tile_bbox_min_max: vec4u,
+};
+
 @group(0) @binding(0) var<storage, read> means_world: array<vec4f>;
 @group(0) @binding(1) var<storage, read> quats_xyzw: array<vec4f>;
 @group(0) @binding(2) var<storage, read> scales_opacity: array<vec4f>;
@@ -30,6 +37,8 @@ struct InstanceData {
 @group(0) @binding(6) var<storage, read_write> project_output_instances: array<InstanceData>;
 @group(0) @binding(7) var<storage, read_write> visibility_flags: array<u32>;
 @group(0) @binding(8) var<uniform> project_uniforms: ProjectUniformBuffer;
+@group(0) @binding(9) var<storage, read_write> projected_tile_splats: array<ProjectedTileSplat>;
+@group(0) @binding(10) var<storage, read_write> projected_tile_hit_counts: array<u32>;
 
 @group(0) @binding(16) var<storage, read> scan_visibility_flags: array<u32>;
 @group(0) @binding(17) var<storage, read_write> local_offsets: array<u32>;
@@ -55,6 +64,7 @@ const SH_C0: f32 = 0.2820947917738781f;
 const DEFAULT_SIGMA_COVERAGE: f32 = 3.0f;
 const BRUSH_COVARIANCE_BLUR_PX: f32 = 0.3f;
 const BRUSH_VISIBILITY_ALPHA_THRESHOLD: f32 = 1.0f / 255.0f;
+const TILE_WIDTH: u32 = 16u;
 
 var<workgroup> scan_scratch: array<u32, 512>;
 
@@ -65,6 +75,15 @@ fn zero_instance() -> InstanceData {
         0.0,
         vec4f(0.0, 0.0, 0.0, 0.0),
         vec4f(0.0, 0.0, 0.0, 0.0),
+    );
+}
+
+fn zero_projected_tile_splat() -> ProjectedTileSplat {
+    return ProjectedTileSplat(
+        vec2f(0.0, 0.0),
+        vec4f(0.0, 0.0, 0.0, 0.0),
+        vec4f(0.0, 0.0, 0.0, 0.0),
+        vec4u(0u, 0u, 0u, 0u),
     );
 }
 
@@ -199,6 +218,80 @@ fn brush_bbox_extent_px(covariance_px: mat2x2f, power_threshold: f32) -> vec2f {
     );
 }
 
+fn tile_rect(tile: vec2u) -> vec4f {
+    let rect_min = vec2f(tile * TILE_WIDTH);
+    let rect_max = rect_min + f32(TILE_WIDTH);
+    return vec4f(rect_min.x, rect_min.y, rect_max.x, rect_max.y);
+}
+
+fn get_bbox(center: vec2f, dims: vec2f, bounds: vec2u) -> vec4u {
+    let min_corner = vec2u(clamp(center - dims, vec2f(0.0), vec2f(bounds)));
+    let max_corner = vec2u(clamp(center + dims + vec2f(1.0), vec2f(0.0), vec2f(bounds)));
+    return vec4u(min_corner, max_corner);
+}
+
+fn get_tile_bbox(pix_center: vec2f, pix_extent: vec2f, tile_bounds: vec2u) -> vec4u {
+    let tile_center = pix_center / f32(TILE_WIDTH);
+    let tile_extent = pix_extent / f32(TILE_WIDTH);
+    return get_bbox(tile_center, tile_extent, tile_bounds);
+}
+
+fn calc_sigma(mean: vec2f, conic: vec3f, pixel_coord: vec2f) -> f32 {
+    let delta = pixel_coord - mean;
+    return 0.5f * (conic.x * delta.x * delta.x + conic.z * delta.y * delta.y) +
+        conic.y * delta.x * delta.y;
+}
+
+fn will_primitive_contribute(rect: vec4f, mean: vec2f, conic: vec3f, power_threshold: f32) -> bool {
+    let x_left = mean.x < rect.x;
+    let x_right = mean.x > rect.z;
+    let in_x_range = !(x_left || x_right);
+
+    let y_above = mean.y < rect.y;
+    let y_below = mean.y > rect.w;
+    let in_y_range = !(y_above || y_below);
+
+    if in_x_range && in_y_range {
+        return true;
+    }
+
+    let closest_corner = vec2f(
+        select(rect.z, rect.x, x_left),
+        select(rect.w, rect.y, y_above),
+    );
+
+    let width = rect.z - rect.x;
+    let height = rect.w - rect.y;
+    let d = vec2f(
+        select(-width, width, x_left),
+        select(-height, height, y_above),
+    );
+    let diff = mean - closest_corner;
+    let t_max = vec2f(
+        select(
+            clamp(
+                (d.x * conic.x * diff.x + d.x * conic.y * diff.y) / (d.x * conic.x * d.x),
+                0.0f,
+                1.0f,
+            ),
+            0.0f,
+            in_y_range,
+        ),
+        select(
+            clamp(
+                (d.y * conic.y * diff.x + d.y * conic.z * diff.y) / (d.y * conic.z * d.y),
+                0.0f,
+                1.0f,
+            ),
+            0.0f,
+            in_x_range,
+        ),
+    );
+    let max_contribution_point = closest_corner + t_max * d;
+    let max_power_in_tile = calc_sigma(mean, conic, max_contribution_point);
+    return max_power_in_tile <= power_threshold;
+}
+
 fn pixel_covariance_to_ndc(covariance_px: mat2x2f, viewport_size_px: vec2f) -> mat2x2f {
     let scale = vec2f(2.0f / max(viewport_size_px.x, 1.0), 2.0f / max(viewport_size_px.y, 1.0));
     let xx = covariance_px[0][0] * scale.x * scale.x;
@@ -322,6 +415,8 @@ fn project_main(
 
     visibility_flags[global_index] = 0u;
     project_output_instances[global_index] = zero_instance();
+    projected_tile_splats[global_index] = zero_projected_tile_splat();
+    projected_tile_hit_counts[global_index] = 0u;
 
     let splat_index = sorted_indices[global_index];
     if splat_index == INVALID_SORTED_INDEX {
@@ -404,8 +499,8 @@ fn project_main(
     }
 
     let ndc_per_pixel = vec2f(
-        2.0 / max(viewport_size_px.x, 1.0),
-        2.0 / max(viewport_size_px.y, 1.0),
+        2.0f / max(viewport_size_px.x, 1.0),
+        2.0f / max(viewport_size_px.y, 1.0),
     );
     let center_ndc = (mean_px - pixel_center) * ndc_per_pixel;
     if !is_reasonable_vec2(center_ndc) {
@@ -446,6 +541,37 @@ fn project_main(
         vec4f(inverse_cov[0][0], inverse_cov[1][0], inverse_cov[1][1], 0.0),
         vec4f(color, base_opacity),
     );
+
+    let mean_px_raster = vec2f(mean_px.x, viewport_size_px.y - mean_px.y);
+    let tile_bounds = vec2u(
+        u32(ceil(viewport_size_px.x / f32(TILE_WIDTH))),
+        u32(ceil(viewport_size_px.y / f32(TILE_WIDTH))),
+    );
+    let tile_bbox = get_tile_bbox(mean_px_raster, extent_px, tile_bounds);
+    let tile_bbox_min = tile_bbox.xy;
+    let tile_bbox_max = tile_bbox.zw;
+    let tile_bbox_width = tile_bbox_max.x - tile_bbox_min.x;
+    let num_tiles_bbox = (tile_bbox_max.y - tile_bbox_min.y) * tile_bbox_width;
+    let conic_px = inverse_2x2(compensated_covariance_px);
+    let packed_conic_px = vec3f(conic_px[0][0], -conic_px[1][0], conic_px[1][1]);
+
+    var num_tiles_hit = 0u;
+    for (var tile_idx = 0u; tile_idx < num_tiles_bbox; tile_idx++) {
+        let tx = (tile_idx % tile_bbox_width) + tile_bbox_min.x;
+        let ty = (tile_idx / tile_bbox_width) + tile_bbox_min.y;
+        let rect = tile_rect(vec2u(tx, ty));
+        if will_primitive_contribute(rect, mean_px_raster, packed_conic_px, power_threshold) {
+            num_tiles_hit += 1u;
+        }
+    }
+
+    projected_tile_splats[global_index] = ProjectedTileSplat(
+        mean_px_raster,
+        vec4f(packed_conic_px, base_opacity),
+        vec4f(color, base_opacity),
+        vec4u(tile_bbox_min, tile_bbox_max),
+    );
+    projected_tile_hit_counts[global_index] = num_tiles_hit;
     visibility_flags[global_index] = 1u;
 }
 

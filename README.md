@@ -6,7 +6,8 @@ Native Rust Gaussian splat viewer built on top of Rerun 0.30.0. V1 extends the b
 
 - One static GraphDECO/Brush-style Gaussian `.ply` file.
 - View-dependent SH shading up to degree 4 when coefficients are present.
-- Brush-style GPU exact projection, SH shading, and compaction on capable backends.
+- Brush-style GPU exact projection, tile mapping, tile sort, tile raster, and SH shading on
+  capable backends.
 - CPU/instance fallback on constrained backends.
 - Separate debug overlay via built-in `Ellipsoids3D`.
 - Optional COLMAP sparse overlay from text `cameras.txt`, `images.txt`, and `points3D.txt`.
@@ -34,10 +35,18 @@ At render time the custom visualizer queries `GaussianSplats3D` batches from the
 
 1. Builds a 3D covariance from quaternion plus anisotropic scale.
 2. Uses the CPU to maintain a depth-sorted candidate list for the current camera.
-3. On compute-capable backends, runs exact GPU projection, evaluates SH on GPU, compacts visible splats, and draws the final instanced quads.
+3. On compute-capable backends, runs exact GPU projection, evaluates SH on GPU, scans tile-hit
+   counts, maps and sorts tile intersections, rasterizes tiles on GPU, and composites the result
+   back into the Spatial3D view.
 4. On constrained backends, falls back to the CPU projection path.
 
-The stable renderer path is intentionally small: one CPU selection stage, one compute projection/compaction stage, and one splat draw pass inside Rerun's built-in `Spatial3DView`.
+The active renderer path is intentionally staged and explicit:
+
+- CPU coarse candidate cull for the current camera
+- GPU exact projection + SH shading
+- GPU tile intersection build + sort
+- GPU tile raster + composite in Rerun's built-in `Spatial3DView`
+- CPU/instance fallback on constrained backends
 
 When the active `wgpu` backend does not support compute storage buffers for this renderer path, the app automatically falls back to the CPU projection path instead of failing at startup. This keeps the viewer usable on constrained EGL/GLES setups while preserving the compute path on capable Vulkan/Metal/DX12 backends.
 
