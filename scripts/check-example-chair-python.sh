@@ -19,20 +19,13 @@ cargo build --release --bin gsplat-rerun >/dev/null
 xvfb-run -a -s '-screen 0 1600x900x24' bash -lc "
   set -euo pipefail
   cd '$repo_root'
-  (target/release/gsplat-rerun \
+  target/release/gsplat-rerun \
       --rrd .artifacts/python_rrd/chair_python.rrd \
       --camera-preset camera_presets/chair_example.json \
-      --wgpu-backend vulkan > '$output_dir/example_chair_python.log' 2>&1) &
-  app_pid=\$!
-  sleep ${GSPLAT_SMOKE_CAPTURE_DELAY_SECONDS:-8}
-  if ! kill -0 \"\$app_pid\" 2>/dev/null; then
-    echo 'example-chair-python exited before smoke capture' >&2
-    wait \"\$app_pid\" || true
-    exit 1
-  fi
-  ffmpeg -y -loglevel error -f x11grab -video_size 1600x900 -i \"\$DISPLAY\" -frames:v 1 '$output_dir/example_chair_python.png'
-  kill \"\$app_pid\" || true
-  wait \"\$app_pid\" || true
+      --wgpu-backend vulkan \
+      --capture-view-screenshot '$output_dir/example_chair_python.png' \
+      --capture-delay-seconds ${GSPLAT_SMOKE_CAPTURE_DELAY_SECONDS:-6} \
+      > '$output_dir/example_chair_python.log' 2>&1
 "
 
 python scripts/check-example-chair.py \

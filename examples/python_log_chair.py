@@ -16,6 +16,8 @@ from plyfile import PlyData
 
 SH_C0 = 0.2820948
 
+APP_ID = "gsplat-rerun"
+PYTHON_RECORDING_ID = "python-chair"
 SPLAT_ENTITY_PATH = "world/splats/main"
 WORLD_ROOT = "world"
 
@@ -117,7 +119,9 @@ def load_gaussian_ply(path: Path) -> tuple[dict[str, np.ndarray], np.ndarray | N
 def log_gaussian_recording(output_path: Path, ply_path: Path) -> None:
     decoded, sh_tensor = load_gaussian_ply(ply_path)
 
-    rr.init("gsplat_python_chair", spawn=False)
+    # Match the Rust viewer application id so the startup blueprint and custom Spatial3D view
+    # apply to this recording when it is loaded back into the native app.
+    rr.init(APP_ID, recording_id=PYTHON_RECORDING_ID, spawn=False)
     rr.save(output_path)
     rr.log(WORLD_ROOT, rr.Clear(recursive=True), static=True)
 
