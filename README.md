@@ -63,7 +63,7 @@ The runtime flow is:
 4. `gaussian_renderer` runs the compute tile path or CPU fallback
 5. The result is composited back into Rerun’s 3D view
 
-For the module map and deeper renderer notes, see [docs/architecture.md](/home/pablo/0Dev/personal/gsplat-rerun/docs/architecture.md).
+For the module map and deeper renderer notes, see [docs/architecture.md](docs/architecture.md).
 
 ## Core commands
 
@@ -107,9 +107,9 @@ pixi task list
 
 ## Included assets
 
-- [examples/brush_chair_30000steps.ply](/home/pablo/0Dev/personal/gsplat-rerun/examples/brush_chair_30000steps.ply): main performance and fidelity reference
-- [examples/brush_mask_example_50steps.ply](/home/pablo/0Dev/personal/gsplat-rerun/examples/brush_mask_example_50steps.ply): smaller checked-in real export
-- [examples/synthetic_gaussians.ply](/home/pablo/0Dev/personal/gsplat-rerun/examples/synthetic_gaussians.ply): tiny hand-authored sanity scene
+- [examples/brush_chair_30000steps.ply](examples/brush_chair_30000steps.ply): main performance and fidelity reference
+- [examples/brush_mask_example_50steps.ply](examples/brush_mask_example_50steps.ply): smaller checked-in real export
+- [examples/synthetic_gaussians.ply](examples/synthetic_gaussians.ply): tiny hand-authored sanity scene
 - `example-bedroom`: downloads `pablovela5620/supersplat-example/splat-bedroom.ply` on first use
 
 ## Validation
@@ -119,7 +119,7 @@ The two important validation commands are:
 - `pixi run validate-reference-strong`
 - `pixi run validate-all`
 
-For what they run and how the Brush comparisons work, see [docs/validation.md](/home/pablo/0Dev/personal/gsplat-rerun/docs/validation.md).
+For what they run and how the Brush comparisons work, see [docs/validation.md](docs/validation.md).
 
 ## Limitations
 

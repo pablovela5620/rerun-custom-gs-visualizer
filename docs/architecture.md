@@ -4,26 +4,26 @@ This repo is organized so the Rerun-facing path stays small and the renderer-fac
 
 ## High-level flow
 
-1. [src/io/](/home/pablo/0Dev/personal/gsplat-rerun/src/io) parses input files into a canonical `GaussianSet`.
-2. [src/gaussian_archetype.rs](/home/pablo/0Dev/personal/gsplat-rerun/src/gaussian_archetype.rs) logs that data into an in-memory Rerun recording.
-3. [src/gaussian_visualizer.rs](/home/pablo/0Dev/personal/gsplat-rerun/src/gaussian_visualizer.rs) queries the archetype inside Rerun’s built-in `Spatial3DView`, extracts camera state, and builds the candidate set.
-4. [src/gaussian_renderer/](/home/pablo/0Dev/personal/gsplat-rerun/src/gaussian_renderer) executes the compute tile path or the CPU fallback path.
+1. [src/io/](../src/io) parses input files into a canonical `GaussianSet`.
+2. [src/gaussian_archetype.rs](../src/gaussian_archetype.rs) logs that data into an in-memory Rerun recording.
+3. [src/gaussian_visualizer.rs](../src/gaussian_visualizer.rs) queries the archetype inside Rerun’s built-in `Spatial3DView`, extracts camera state, and builds the candidate set.
+4. [src/gaussian_renderer/](../src/gaussian_renderer) executes the compute tile path or the CPU fallback path.
 5. The final image is composited back into the standard Rerun view.
 
 ## Module map
 
-- [src/app/](/home/pablo/0Dev/personal/gsplat-rerun/src/app): native app glue, startup blueprint, loading, benchmark and screenshot helpers
-- [src/scene.rs](/home/pablo/0Dev/personal/gsplat-rerun/src/scene.rs): canonical Gaussian scene data and stable entity paths
-- [src/render_state.rs](/home/pablo/0Dev/personal/gsplat-rerun/src/render_state.rs): UI controls, diagnostics, shared render state
-- [src/camera.rs](/home/pablo/0Dev/personal/gsplat-rerun/src/camera.rs): camera approximation and quaternion normalization helpers
-- [src/projection.rs](/home/pablo/0Dev/personal/gsplat-rerun/src/projection.rs): CPU projection/reference math
-- [src/sh.rs](/home/pablo/0Dev/personal/gsplat-rerun/src/sh.rs): SH decode and evaluation
-- [src/gaussian_visualizer.rs](/home/pablo/0Dev/personal/gsplat-rerun/src/gaussian_visualizer.rs): Rerun query layer and candidate construction
-- [src/gaussian_renderer/mod.rs](/home/pablo/0Dev/personal/gsplat-rerun/src/gaussian_renderer/mod.rs): thin renderer facade and shared GPU resource ownership
-- [src/gaussian_renderer/cpu.rs](/home/pablo/0Dev/personal/gsplat-rerun/src/gaussian_renderer/cpu.rs): CPU fallback preparation
-- [src/gaussian_renderer/compute.rs](/home/pablo/0Dev/personal/gsplat-rerun/src/gaussian_renderer/compute.rs): compute/tile renderer path
-- [src/gaussian_renderer/gpu_types.rs](/home/pablo/0Dev/personal/gsplat-rerun/src/gaussian_renderer/gpu_types.rs): hot-path GPU data layouts
-- [src/bin/offscreen_render.rs](/home/pablo/0Dev/personal/gsplat-rerun/src/bin/offscreen_render.rs): offscreen render oracle used by parity tooling
+- [src/app/](../src/app): native app glue, startup blueprint, loading, benchmark and screenshot helpers
+- [src/scene.rs](../src/scene.rs): canonical Gaussian scene data and stable entity paths
+- [src/render_state.rs](../src/render_state.rs): UI controls, diagnostics, shared render state
+- [src/camera.rs](../src/camera.rs): camera approximation and quaternion normalization helpers
+- [src/projection.rs](../src/projection.rs): CPU projection/reference math
+- [src/sh.rs](../src/sh.rs): SH decode and evaluation
+- [src/gaussian_visualizer.rs](../src/gaussian_visualizer.rs): Rerun query layer and candidate construction
+- [src/gaussian_renderer/mod.rs](../src/gaussian_renderer/mod.rs): thin renderer facade and shared GPU resource ownership
+- [src/gaussian_renderer/cpu.rs](../src/gaussian_renderer/cpu.rs): CPU fallback preparation
+- [src/gaussian_renderer/compute.rs](../src/gaussian_renderer/compute.rs): compute/tile renderer path
+- [src/gaussian_renderer/gpu_types.rs](../src/gaussian_renderer/gpu_types.rs): hot-path GPU data layouts
+- [src/bin/offscreen_render.rs](../src/bin/offscreen_render.rs): offscreen render oracle used by parity tooling
 
 ## Renderer paths
 
