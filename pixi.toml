@@ -45,6 +45,13 @@ cmd = "cargo run --release --bin gsplat-rerun -- --ply examples/brush_mask_examp
 [tasks.example-chair]
 cmd = "cargo run --release --bin gsplat-rerun -- --ply examples/brush_chair_30000steps.ply --camera-preset camera_presets/chair_example.json --wgpu-backend {% if pixi.is_osx %}metal{% else %}vulkan{% endif %}"
 
+[tasks.generate-chair-python-rrd]
+cmd = "python examples/python_log_chair.py --output .artifacts/python_rrd/chair_python.rrd"
+
+[tasks.example-chair-python]
+depends-on = ["generate-chair-python-rrd"]
+cmd = "cargo run --release --bin gsplat-rerun -- --rrd .artifacts/python_rrd/chair_python.rrd --camera-preset camera_presets/chair_example.json --wgpu-backend {% if pixi.is_osx %}metal{% else %}vulkan{% endif %}"
+
 [tasks.example-bedroom]
 depends-on = ["download-bedroom-example"]
 cmd = "cargo run --release --bin gsplat-rerun -- --ply .artifacts/hf_assets/splat-bedroom.ply --wgpu-backend {% if pixi.is_osx %}metal{% else %}vulkan{% endif %}"
@@ -97,6 +104,9 @@ cmd = "scripts/compare-sh-fixtures.sh"
 [tasks.check-example-chair]
 cmd = "scripts/check-example-chair.sh"
 
+[tasks.check-example-chair-python]
+cmd = "scripts/check-example-chair-python.sh"
+
 [tasks.check-example-bedroom-compute]
 depends-on = ["download-bedroom-example"]
 cmd = "scripts/check-example-bedroom-compute.sh"
@@ -121,8 +131,12 @@ cmake = "*"
 huggingface_hub = "*"
 numpy = "*"
 pkg-config = "*"
+plyfile = "*"
 python = "3.12.*"
 rust = "1.93.*"
+
+[pypi-dependencies]
+rerun-sdk = "==0.30.0"
 
 [target.linux-64.dependencies]
 libxkbcommon = "*"

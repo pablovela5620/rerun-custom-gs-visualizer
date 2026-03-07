@@ -14,6 +14,7 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png"]
 mimalloc = "0.1"
 rayon = "1.11"
 re_crash_handler = "=0.30.0"
+re_data_source = "=0.30.0"
 re_log = "=0.30.0"
 re_log_channel = "=0.30.0"
 re_log_types = "=0.30.0"

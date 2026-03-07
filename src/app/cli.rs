@@ -13,6 +13,8 @@ pub const RECORDING_NAME: &str = "Gaussian Splat Viewer";
 pub(super) struct SceneSources {
     /// Main Gaussian scene file.
     pub ply_path: Option<PathBuf>,
+    /// Optional external Rerun recording containing `GaussianSplats3D` data.
+    pub rrd_path: Option<PathBuf>,
     /// Optional COLMAP sparse reconstruction root.
     pub colmap_path: Option<PathBuf>,
     /// Optional explicit image root for COLMAP source images.
@@ -26,6 +28,9 @@ pub(super) struct SceneSources {
 pub struct CliArgs {
     #[arg(long)]
     pub ply: Option<PathBuf>,
+
+    #[arg(long)]
+    pub rrd: Option<PathBuf>,
 
     #[arg(long)]
     pub colmap: Option<PathBuf>,

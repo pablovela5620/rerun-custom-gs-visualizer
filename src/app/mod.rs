@@ -9,7 +9,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use camino::Utf8PathBuf;
+use re_data_source::LogDataSource;
 use re_log_channel::{LogReceiver, LogSender};
+use re_log_types::FileSource;
 use re_renderer::external::wgpu;
 use re_sdk::sink::CallbackSink;
 use re_sdk_types::View as _;
@@ -79,6 +81,7 @@ impl GsplatApp {
             recording,
             sources: SceneSources {
                 ply_path: args.ply,
+                rrd_path: args.rrd,
                 colmap_path: args.colmap,
                 image_root: args.images,
                 camera_preset_path: args.camera_preset,
@@ -104,7 +107,9 @@ impl GsplatApp {
                 }),
         };
 
-        if let Err(err) = app.reload_from_sources() {
+        if let Some(rrd_path) = app.sources.rrd_path.clone() {
+            app.load_external_recording(rrd_path);
+        } else if let Err(err) = app.reload_from_sources() {
             app.last_error = Some(err.to_string());
             app.gaussians = Some(synthetic_scene());
             app.colmap = None;
@@ -159,6 +164,25 @@ impl GsplatApp {
             capture.completed = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
+    }
+
+    fn load_external_recording(&mut self, path: std::path::PathBuf) {
+        self.gaussians = None;
+        self.colmap = None;
+        self.last_error = None;
+        self.status_line = format!("Loading external recording from {}", path.display());
+        self.viewer
+            .command_sender
+            .send_system(re_viewer::SystemCommand::LoadDataSource(
+                LogDataSource::FilePath {
+                    file_source: FileSource::Cli,
+                    path,
+                    follow: false,
+                },
+            ));
+        let mut shared = SHARED_RENDER_STATE.lock().unwrap();
+        shared.stats.total_splats = 0;
+        shared.scene_generation = shared.scene_generation.wrapping_add(1);
     }
 
     fn controls_ui(&mut self, ctx: &egui::Context) {
@@ -259,11 +283,15 @@ impl GsplatApp {
                 ui.separator();
                 ui.label("Sources");
                 ui.monospace(
-                    self.sources
-                        .ply_path
-                        .as_ref()
-                        .map(|path| path.display().to_string())
-                        .unwrap_or_else(|| "<synthetic>".to_owned()),
+                    if let Some(path) = &self.sources.rrd_path {
+                        format!("recording: {}", path.display())
+                    } else {
+                        self.sources
+                            .ply_path
+                            .as_ref()
+                            .map(|path| path.display().to_string())
+                            .unwrap_or_else(|| "<synthetic>".to_owned())
+                    },
                 );
                 if let Some(path) = &self.sources.colmap_path {
                     ui.monospace(path.display().to_string());
@@ -272,10 +300,12 @@ impl GsplatApp {
                     ui.monospace(format!("camera preset: {}", path.display()));
                 }
 
-                if ui.button("Reload From Disk").clicked()
-                    && let Err(err) = self.reload_from_sources()
-                {
-                    self.last_error = Some(err.to_string());
+                if ui.button("Reload From Disk").clicked() {
+                    if let Some(path) = self.sources.rrd_path.clone() {
+                        self.load_external_recording(path);
+                    } else if let Err(err) = self.reload_from_sources() {
+                        self.last_error = Some(err.to_string());
+                    }
                 }
 
                 ui.separator();

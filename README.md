@@ -2,6 +2,9 @@
 
 Thin Gaussian splat viewer built on top of Rerun `0.30.0`.
 
+The repo also includes a small Rerun Python SDK `0.30.0` example that writes the same custom
+`GaussianSplats3D` data contract into an `.rrd`, then opens that recording in this custom viewer.
+
 The repo keeps the Rerun-facing shape simple:
 
 `custom archetype -> custom visualizer -> custom renderer`
@@ -22,6 +25,12 @@ Run the main reference scene:
 
 ```bash
 pixi run example-chair
+```
+
+Generate the chair recording from Python and open it in the same custom viewer:
+
+```bash
+pixi run example-chair-python
 ```
 
 Run the dense-scene stress example:
@@ -74,6 +83,7 @@ These are the commands a new engineer usually needs:
 
 ```bash
 pixi run example-chair
+pixi run example-chair-python
 pixi run example-bedroom
 pixi run view-ply -- /absolute/path/to/scene.ply
 pixi run validate-all
