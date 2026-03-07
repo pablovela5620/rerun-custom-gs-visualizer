@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$repo_root"
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$script_dir/gsplat-common.sh"
+gsplat_cd_repo_root
 
 output_dir=".artifacts/render_compare_offscreen"
 mkdir -p "$output_dir"
 
-cargo build --release --bin offscreen_render
-cargo build --manifest-path third_party/brush/Cargo.toml --locked --release -p brush-app --bin brush-offscreen
+gsplat_build_offscreen_renderer
+gsplat_build_brush_offscreen
 
 target/release/offscreen_render \
   --ply examples/brush_chair_30000steps.ply \
@@ -17,7 +18,7 @@ target/release/offscreen_render \
   --width 960 \
   --height 540
 
-cargo run --manifest-path third_party/brush/Cargo.toml --locked --release -p brush-app --bin brush-offscreen -- \
+third_party/brush/target/release/brush-offscreen \
   --ply examples/brush_chair_30000steps.ply \
   --camera-preset camera_presets/chair_example.json \
   --output "$output_dir/chair_brush_offscreen.png" \

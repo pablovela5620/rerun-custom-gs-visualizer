@@ -77,6 +77,9 @@ For the module map and deeper renderer notes, see [docs/architecture.md](docs/ar
 For the longer-term separation plan toward Python logging and possible upstream Rerun integration,
 see [docs/python_splats_plan.md](docs/python_splats_plan.md).
 
+For the concrete Python `.rrd` implementation that works today, see
+[docs/python_implementation.md](docs/python_implementation.md).
+
 ## Core commands
 
 These are the commands a new engineer usually needs:

@@ -1,13 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$repo_root"
-
-if [[ "$(uname -s)" != "Linux" ]]; then
-  echo "pixi run check-example-bedroom-compute is currently Linux-only because it launches the native viewer under xvfb." >&2
-  exit 2
-fi
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$script_dir/gsplat-common.sh"
+gsplat_cd_repo_root
+gsplat_require_linux_xvfb "check-example-bedroom-compute"
 
 output_dir=".artifacts/bedroom_compute_smoke"
 mkdir -p "$output_dir"
@@ -17,24 +14,27 @@ rm -f \
   "$output_dir/metrics.json" \
   "$output_dir/bedroom_compute_vs_cpu_diff.png"
 
-capture_view() {
-  local output_png="$1"
-  local renderer_path="$2"
+gsplat_build_viewer
 
-  xvfb-run -a -s '-screen 0 1600x900x24' bash -lc "
-    set -euo pipefail
-    cd '$repo_root'
-    timeout 14s cargo run --release --bin gsplat-rerun -- \
-      --ply .artifacts/hf_assets/splat-bedroom.ply \
-      --renderer-path '$renderer_path' \
-      --capture-view-screenshot '$output_png' \
-      --capture-delay-seconds 4 \
-      --wgpu-backend vulkan
-  "
-}
+gsplat_capture_rerun_view \
+  "$output_dir/bedroom_cpu.png" \
+  4 \
+  "-screen 0 1600x900x24" \
+  timeout 14s \
+  target/release/gsplat-rerun \
+  --ply .artifacts/hf_assets/splat-bedroom.ply \
+  --renderer-path cpu \
+  --wgpu-backend vulkan
 
-capture_view "$output_dir/bedroom_cpu.png" cpu
-capture_view "$output_dir/bedroom_compute.png" compute
+gsplat_capture_rerun_view \
+  "$output_dir/bedroom_compute.png" \
+  4 \
+  "-screen 0 1600x900x24" \
+  timeout 14s \
+  target/release/gsplat-rerun \
+  --ply .artifacts/hf_assets/splat-bedroom.ply \
+  --renderer-path compute \
+  --wgpu-backend vulkan
 
 python scripts/compare-chair-metrics.py \
   --input-dir "$output_dir" \

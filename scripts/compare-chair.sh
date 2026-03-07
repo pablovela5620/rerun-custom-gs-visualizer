@@ -1,54 +1,41 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$repo_root"
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$script_dir/gsplat-common.sh"
+gsplat_cd_repo_root
+gsplat_require_linux_xvfb "compare-chair"
 
-if [[ "$(uname -s)" != "Linux" ]]; then
-  echo "pixi run compare-chair is currently Linux-only because it launches the native viewer under xvfb." >&2
-  exit 2
-fi
-
-source scripts/gsplat-common.sh
 gsplat_prepare_args --ply examples/brush_chair_30000steps.ply --camera-preset camera_presets/chair_example.json
 rerun_args=("${GSPLAT_ARGS[@]}")
 
 output_dir=".artifacts/render_compare"
 mkdir -p "$output_dir"
 
-cargo build --release
-cargo build --manifest-path third_party/brush/Cargo.toml --locked --release -p brush-app --bin brush-offscreen
+gsplat_build_viewer
+gsplat_build_brush_offscreen
 
-capture_view() {
-  local output_png="$1"
-  shift
+rm -f "$output_dir/chair_rerun_cpu_view.png" "$output_dir/chair_rerun_compute_view.png"
 
-  xvfb-run -a -s '-screen 0 1920x1080x24' bash -lc "
-    set -euo pipefail
-    cd '$repo_root'
-    rm -f '$output_png'
-    $* --capture-view-screenshot '$output_png' --capture-delay-seconds 4
-  "
-}
-
-capture_view \
+gsplat_capture_rerun_view \
   "$output_dir/chair_rerun_cpu_view.png" \
-  "target/release/gsplat-rerun ${rerun_args[*]} --renderer-path cpu --hide-controls"
+  4 \
+  "-screen 0 1920x1080x24" \
+  target/release/gsplat-rerun \
+  "${rerun_args[@]}" \
+  --renderer-path cpu \
+  --hide-controls
 
-capture_view \
+gsplat_capture_rerun_view \
   "$output_dir/chair_rerun_compute_view.png" \
-  "target/release/gsplat-rerun ${rerun_args[*]} --renderer-path compute --hide-controls"
+  4 \
+  "-screen 0 1920x1080x24" \
+  target/release/gsplat-rerun \
+  "${rerun_args[@]}" \
+  --renderer-path compute \
+  --hide-controls
 
-read brush_width brush_height < <(python - "$output_dir/chair_rerun_compute_view.png" <<'PY'
-import json, subprocess, sys
-probe = subprocess.check_output([
-    'ffprobe', '-v', 'error', '-select_streams', 'v:0',
-    '-show_entries', 'stream=width,height', '-of', 'json', sys.argv[1]
-], text=True)
-stream = json.loads(probe)['streams'][0]
-print(stream['width'], stream['height'])
-PY
-)
+read -r brush_width brush_height < <(gsplat_probe_image_size "$output_dir/chair_rerun_compute_view.png")
 
 third_party/brush/target/release/brush-offscreen \
   --ply examples/brush_chair_30000steps.ply \
