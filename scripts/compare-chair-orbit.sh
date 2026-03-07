@@ -5,7 +5,7 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
 
 if [[ "$(uname -s)" != "Linux" ]]; then
-  echo "pixi run compare-chair-orbit is currently Linux-only because it uses xvfb/X11 capture." >&2
+  echo "pixi run compare-chair-orbit is currently Linux-only because it launches the native viewer under xvfb." >&2
   exit 2
 fi
 
@@ -23,20 +23,15 @@ python scripts/generate_orbit_presets.py \
 cargo build --release
 cargo build --manifest-path third_party/brush/Cargo.toml --locked --release -p brush-app --bin brush-offscreen
 
-capture_live() {
-  local name="$1"
-  local command="$2"
+capture_live_view() {
+  local output_png="$1"
+  shift
 
   xvfb-run -a -s '-screen 0 1600x900x24' bash -lc "
     set -euo pipefail
     cd '$repo_root'
-    rm -f '$output_dir/$name.png' '$output_dir/$name.log'
-    ($command > '$output_dir/$name.log' 2>&1) &
-    app_pid=\$!
-    sleep ${GSPLAT_ORBIT_CAPTURE_DELAY_SECONDS:-4}
-    ffmpeg -y -loglevel error -f x11grab -video_size 1600x900 -i \"\$DISPLAY\" -frames:v 1 '$output_dir/$name.png'
-    kill \"\$app_pid\" || true
-    wait \"\$app_pid\" || true
+    rm -f '$output_png'
+    $* --capture-view-screenshot '$output_png' --capture-delay-seconds ${GSPLAT_ORBIT_CAPTURE_DELAY_SECONDS:-4}
   "
 }
 
@@ -46,20 +41,18 @@ for preset_path in "$preset_dir"/orbit_*.json; do
   gsplat_prepare_args --ply examples/brush_chair_30000steps.ply --camera-preset "$preset_path"
   rerun_args=("${GSPLAT_ARGS[@]}")
 
-  capture_live \
-    "live_rerun_compute_${frame_name}" \
-    "target/release/gsplat-rerun ${rerun_args[*]} --renderer-path compute --hide-controls --capture-view-rect-json $output_dir/live_rerun_compute_${frame_name}_view.json"
+  capture_live_view \
+    "$output_dir/live_rerun_compute_view_${frame_name}.png" \
+    "target/release/gsplat-rerun ${rerun_args[*]} --renderer-path compute --hide-controls"
 
-  python scripts/crop_view_rect.py \
-    --input "$output_dir/live_rerun_compute_${frame_name}.png" \
-    --view-rect-json "$output_dir/live_rerun_compute_${frame_name}_view.json" \
-    --output "$output_dir/live_rerun_compute_view_${frame_name}.png"
-
-  read live_width live_height < <(python - "$output_dir/live_rerun_compute_${frame_name}_view.json" <<'PY'
-import json, sys
-payload = json.load(open(sys.argv[1], encoding="utf-8"))
-rect = payload["rect_pixels"]
-print(rect["width"], rect["height"])
+  read live_width live_height < <(python - "$output_dir/live_rerun_compute_view_${frame_name}.png" <<'PY'
+import json, subprocess, sys
+probe = subprocess.check_output([
+    'ffprobe', '-v', 'error', '-select_streams', 'v:0',
+    '-show_entries', 'stream=width,height', '-of', 'json', sys.argv[1]
+], text=True)
+stream = json.loads(probe)['streams'][0]
+print(stream['width'], stream['height'])
 PY
   )
 

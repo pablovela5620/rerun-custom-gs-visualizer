@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
+use camino::Utf8PathBuf;
 use clap::{Parser, ValueEnum};
 use glam::{Quat, Vec3};
 use re_log_channel::{LogReceiver, LogSender};
@@ -24,6 +25,7 @@ use re_sdk_types::datatypes::{
     Bool, EntityPath as BlueprintEntityPath, Rgba32, Uuid as BlueprintUuid,
 };
 use re_viewer::external::{eframe, egui};
+use re_viewer::SystemCommandSender as _;
 use serde::Serialize;
 
 use crate::camera_preset::CameraPreset;
@@ -76,6 +78,12 @@ pub struct CliArgs {
 
     #[arg(long)]
     pub capture_view_rect_json: Option<PathBuf>,
+
+    #[arg(long)]
+    pub capture_view_screenshot: Option<PathBuf>,
+
+    #[arg(long, default_value_t = 2.0)]
+    pub capture_delay_seconds: f32,
 }
 
 #[derive(Clone, Copy, Debug, Default, ValueEnum)]
@@ -107,6 +115,7 @@ pub struct GsplatApp {
     benchmark: Option<BenchmarkRun>,
     show_controls: bool,
     capture_view_rect_json: Option<PathBuf>,
+    capture_screenshot: Option<CaptureScreenshotRun>,
 }
 
 struct BenchmarkRun {
@@ -136,6 +145,15 @@ struct BenchmarkReport {
     average_tile_intersections: f32,
     observed_fps: f32,
     cpu_submit_fps_estimate: f32,
+}
+
+struct CaptureScreenshotRun {
+    started_at: Instant,
+    delay_seconds: f32,
+    output_path: Utf8PathBuf,
+    view_id: re_viewer_context::ViewId,
+    requested: bool,
+    completed: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -258,6 +276,15 @@ impl GsplatApp {
             }),
             show_controls: !args.hide_controls && args.benchmark_seconds.is_none(),
             capture_view_rect_json: args.capture_view_rect_json,
+            capture_screenshot: args.capture_view_screenshot.map(|path| CaptureScreenshotRun {
+                started_at: Instant::now(),
+                delay_seconds: args.capture_delay_seconds.max(0.0),
+                output_path: Utf8PathBuf::from_path_buf(path)
+                    .expect("capture_view_screenshot path must be valid UTF-8"),
+                view_id: re_viewer_context::ViewId::from_bytes(STARTUP_VIEW_ID_BYTES),
+                requested: false,
+                completed: false,
+            }),
         };
 
         if let Err(err) = app.reload_from_sources() {
@@ -335,6 +362,37 @@ impl GsplatApp {
             }
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    fn update_capture_screenshot(&mut self, ctx: &egui::Context) {
+        let Some(capture) = self.capture_screenshot.as_mut() else {
+            return;
+        };
+        if capture.completed {
+            return;
+        }
+
+        ctx.request_repaint();
+
+        if !capture.requested && capture.started_at.elapsed().as_secs_f32() >= capture.delay_seconds
+        {
+            let _ = std::fs::remove_file(capture.output_path.as_std_path());
+            self.viewer
+                .command_sender
+                .send_system(re_viewer::SystemCommand::SaveScreenshot {
+                    target: re_viewer_context::ScreenshotTarget::SaveToPath(
+                        capture.output_path.clone(),
+                    ),
+                    view_id: Some(capture.view_id),
+                });
+            capture.requested = true;
+        }
+
+        if capture.requested && capture.output_path.as_std_path().exists() {
+            println!("CAPTURE_SCREENSHOT {}", capture.output_path);
+            capture.completed = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
     }
 
     fn reload_from_sources(&mut self) -> anyhow::Result<()> {
@@ -687,6 +745,7 @@ impl eframe::App for GsplatApp {
         self.controls_ui(ctx);
         eframe::App::update(&mut self.viewer, ctx, frame);
         self.write_view_rect_capture(ctx);
+        self.update_capture_screenshot(ctx);
         self.update_benchmark(ctx);
     }
 }

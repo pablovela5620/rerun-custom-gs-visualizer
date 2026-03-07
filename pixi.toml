@@ -84,11 +84,11 @@ cmd = "scripts/check-example-chair.sh"
 cmd = "python scripts/validate-reference.py"
 
 [tasks.validate-reference]
-depends-on = ["check-example-chair", "bench-reference", "compare-chair-offscreen"]
+depends-on = ["check-example-chair", "bench-reference", "compare-chair-offscreen", "compare-chair"]
 cmd = "python scripts/validate-reference.py"
 
 [tasks.validate-reference-strong]
-depends-on = ["check-example-chair", "bench-reference", "compare-chair-offscreen", "compare-chair-orbit"]
+depends-on = ["check-example-chair", "bench-reference", "compare-chair-offscreen", "compare-chair", "compare-chair-orbit"]
 cmd = "python scripts/validate-reference.py --orbit-json .artifacts/render_compare_orbit/metrics.json"
 
 [tasks.test]

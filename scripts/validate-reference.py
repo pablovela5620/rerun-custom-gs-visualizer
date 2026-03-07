@@ -10,8 +10,11 @@ DEFAULT_MIN_OBSERVED_FPS = 75.0
 DEFAULT_MIN_OFFSCREEN_PSNR = 35.0
 DEFAULT_MAX_OFFSCREEN_MAE = 1.0
 DEFAULT_MIN_SMOKE_MEAN_LUMA = 0.03
+DEFAULT_MAX_LIVE_SINGLE_MAE = 3.0
 DEFAULT_MIN_ORBIT_OFFSCREEN_MEAN_PSNR = 35.0
 DEFAULT_MAX_ORBIT_OFFSCREEN_MAX_MAE = 1.0
+DEFAULT_MAX_ORBIT_LIVE_MEAN_MAE = 2.5
+DEFAULT_MAX_ORBIT_LIVE_MAX_MAE = 3.0
 
 
 def load_json(path: Path) -> dict:
@@ -31,6 +34,11 @@ def main() -> None:
         default=Path(".artifacts/render_compare_offscreen/metrics.json"),
     )
     parser.add_argument(
+        "--live-json",
+        type=Path,
+        default=Path(".artifacts/render_compare/metrics.json"),
+    )
+    parser.add_argument(
         "--smoke-json",
         type=Path,
         default=Path(".artifacts/example_smoke/example_chair.json"),
@@ -44,6 +52,7 @@ def main() -> None:
     parser.add_argument("--min-offscreen-psnr", type=float, default=DEFAULT_MIN_OFFSCREEN_PSNR)
     parser.add_argument("--max-offscreen-mae", type=float, default=DEFAULT_MAX_OFFSCREEN_MAE)
     parser.add_argument("--min-smoke-mean-luma", type=float, default=DEFAULT_MIN_SMOKE_MEAN_LUMA)
+    parser.add_argument("--max-live-single-mae", type=float, default=DEFAULT_MAX_LIVE_SINGLE_MAE)
     parser.add_argument(
         "--min-orbit-offscreen-mean-psnr",
         type=float,
@@ -54,10 +63,21 @@ def main() -> None:
         type=float,
         default=DEFAULT_MAX_ORBIT_OFFSCREEN_MAX_MAE,
     )
+    parser.add_argument(
+        "--max-orbit-live-mean-mae",
+        type=float,
+        default=DEFAULT_MAX_ORBIT_LIVE_MEAN_MAE,
+    )
+    parser.add_argument(
+        "--max-orbit-live-max-mae",
+        type=float,
+        default=DEFAULT_MAX_ORBIT_LIVE_MAX_MAE,
+    )
     args = parser.parse_args()
 
     bench = load_json(args.bench_json)
     offscreen = load_json(args.offscreen_json)
+    live = load_json(args.live_json)
     smoke = load_json(args.smoke_json)
 
     observed_fps = float(bench["observed_fps"])
@@ -65,14 +85,21 @@ def main() -> None:
     offscreen_pair = offscreen["pairs"]["rerun_offscreen_vs_brush_offscreen"]["cropped"]
     offscreen_psnr = float(offscreen_pair["psnr_db"])
     offscreen_mae = float(offscreen_pair["mae"])
+    live_pair = live["pairs"]["rerun_compute_view_vs_brush_offscreen"]["cropped"]
+    live_single_mae = float(live_pair["mae"])
     smoke_mean_luma = float(smoke["mean_luma"])
     smoke_passed = bool(smoke["passed"])
+    orbit_live_mean_mae = None
+    orbit_live_max_mae = None
     orbit_mean_psnr = None
     orbit_max_mae = None
 
     if args.orbit_json is not None:
         orbit = load_json(args.orbit_json)
         orbit_summary = orbit["families"]["offscreen_rerun_vs_brush_offscreen"]["summary"]
+        orbit_live_summary = orbit["families"]["live_rerun_compute_view_vs_brush_offscreen"]["summary"]
+        orbit_live_mean_mae = float(orbit_live_summary["mean_mae"])
+        orbit_live_max_mae = float(orbit_live_summary["max_mae"])
         orbit_mean_psnr = float(orbit_summary["mean_psnr_db"])
         orbit_max_mae = float(orbit_summary["max_mae"])
 
@@ -97,6 +124,10 @@ def main() -> None:
         failures.append(
             f"offscreen_mae {offscreen_mae:.3f} > allowed {args.max_offscreen_mae:.3f}"
         )
+    if live_single_mae > args.max_live_single_mae:
+        failures.append(
+            f"live_single_mae {live_single_mae:.3f} > allowed {args.max_live_single_mae:.3f}"
+        )
     if orbit_mean_psnr is not None and orbit_mean_psnr < args.min_orbit_offscreen_mean_psnr:
         failures.append(
             f"orbit_offscreen_mean_psnr {orbit_mean_psnr:.3f} < required {args.min_orbit_offscreen_mean_psnr:.3f}"
@@ -105,6 +136,14 @@ def main() -> None:
         failures.append(
             f"orbit_offscreen_max_mae {orbit_max_mae:.3f} > allowed {args.max_orbit_offscreen_max_mae:.3f}"
         )
+    if orbit_live_mean_mae is not None and orbit_live_mean_mae > args.max_orbit_live_mean_mae:
+        failures.append(
+            f"orbit_live_mean_mae {orbit_live_mean_mae:.3f} > allowed {args.max_orbit_live_mean_mae:.3f}"
+        )
+    if orbit_live_max_mae is not None and orbit_live_max_mae > args.max_orbit_live_max_mae:
+        failures.append(
+            f"orbit_live_max_mae {orbit_live_max_mae:.3f} > allowed {args.max_orbit_live_max_mae:.3f}"
+        )
 
     summary = (
         "Reference validation:"
@@ -112,12 +151,20 @@ def main() -> None:
         f" renderer_path={renderer_path},"
         f" observed_fps={observed_fps:.2f},"
         f" offscreen_psnr={offscreen_psnr:.3f},"
-        f" offscreen_mae={offscreen_mae:.3f}"
+        f" offscreen_mae={offscreen_mae:.3f},"
+        f" live_single_mae={live_single_mae:.3f}"
     )
-    if orbit_mean_psnr is not None and orbit_max_mae is not None:
+    if (
+        orbit_mean_psnr is not None
+        and orbit_max_mae is not None
+        and orbit_live_mean_mae is not None
+        and orbit_live_max_mae is not None
+    ):
         summary += (
             f", orbit_offscreen_mean_psnr={orbit_mean_psnr:.3f},"
-            f" orbit_offscreen_max_mae={orbit_max_mae:.3f}"
+            f" orbit_offscreen_max_mae={orbit_max_mae:.3f},"
+            f" orbit_live_mean_mae={orbit_live_mean_mae:.3f},"
+            f" orbit_live_max_mae={orbit_live_max_mae:.3f}"
         )
     print(summary)
 

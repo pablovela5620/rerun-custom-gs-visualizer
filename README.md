@@ -152,7 +152,8 @@ pixi run compare-chair
 That task writes screenshots, exported view-rect JSON, cropped viewport images, and `metrics.json`
 under `.artifacts/render_compare/`.
 Brush stays the oracle through its offscreen renderer rather than its live UI layout.
-It is currently Linux-only because it uses `xvfb` plus X11 capture.
+It is currently Linux-only because it launches the native viewer under `xvfb`, but the captured
+image now comes from Rerun's direct per-view screenshot path rather than an X11 window grab.
 
 Render the shared chair preset directly through both offscreen renderers:
 
@@ -185,7 +186,8 @@ for each frame, renders size-matched Brush offscreen references, and also keeps 
 renderer-to-renderer oracle across the same orbit. It writes aggregate metrics under
 `.artifacts/render_compare_orbit/` and is the main guardrail against live-view regressions that
 only show up while moving the camera.
-Like `compare-chair`, it is currently Linux-only because it uses `xvfb` plus X11 capture.
+Like `compare-chair`, it is currently Linux-only because it launches the viewer under `xvfb`, but
+the live images come from direct per-view screenshots rather than raw window capture.
 
 Validate the current chair reference against the repo thresholds:
 
@@ -199,6 +201,7 @@ Current hard thresholds are:
 - `bench-reference`: `observed_fps >= 75`
 - `compare-chair-offscreen`: `PSNR >= 35 dB`
 - `compare-chair-offscreen`: `MAE <= 1.0`
+- `compare-chair`: live single-frame `MAE <= 3.0`
 
 Run the stronger Linux-only validation, including the 20-view offscreen orbit oracle:
 
@@ -210,10 +213,13 @@ That adds these orbit thresholds on top of the normal validation:
 
 - `compare-chair-orbit` offscreen family: `mean PSNR >= 35 dB`
 - `compare-chair-orbit` offscreen family: `max MAE <= 1.0`
+- `compare-chair-orbit` live family: `mean MAE <= 2.5`
+- `compare-chair-orbit` live family: `max MAE <= 3.0`
 
 `compare-chair` and `compare-chair-orbit` remain noisier than the offscreen oracle because they
-still include live window capture and presentation, but they now crop the exact Spatial3D viewport
-and no longer depend on Brush's live UI chrome.
+still include live presentation and swapchain effects, but they now use direct per-view screenshots,
+crop the exact Spatial3D viewport, linearize the saved Rerun PNGs back to linear space for
+comparison, and no longer depend on Brush's live UI chrome.
 
 Render an arbitrary PLY through the repo's offscreen reference path:
 

@@ -7,6 +7,7 @@ default-run = "gsplat-rerun"
 [dependencies]
 anyhow = "1.0"
 bytemuck = { version = "1.23", features = ["derive"] }
+camino = "1.1"
 clap = { version = "4.5", features = ["derive"] }
 glam = "0.30"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }

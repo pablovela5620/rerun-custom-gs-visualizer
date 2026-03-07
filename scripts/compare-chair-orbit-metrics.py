@@ -50,6 +50,16 @@ def load_rgb_image(path: Path) -> np.ndarray:
     return np.frombuffer(raw, dtype=np.uint8).reshape(height, width, 3).astype(np.float32)
 
 
+def srgb_u8_to_linear_u8(image: np.ndarray) -> np.ndarray:
+    normalized = np.clip(image / 255.0, 0.0, 1.0)
+    linear = np.where(
+        normalized <= 0.04045,
+        normalized / 12.92,
+        ((normalized + 0.055) / 1.055) ** 2.4,
+    )
+    return linear * 255.0
+
+
 def write_rgb_image(path: Path, image: np.ndarray) -> None:
     height, width, _ = image.shape
     subprocess.run(
@@ -106,6 +116,8 @@ def compare_family(
     rhs_prefix: str,
     family_name: str,
     crop: tuple[int, int, int, int],
+    linearize_lhs: bool = False,
+    linearize_rhs: bool = False,
 ) -> dict[str, object]:
     frames: list[dict[str, object]] = []
     maes: list[float] = []
@@ -116,6 +128,10 @@ def compare_family(
         frame_name = f"{frame_index:02d}"
         lhs = load_rgb_image(output_dir / f"{lhs_prefix}_{frame_name}.png")
         rhs = load_rgb_image(output_dir / f"{rhs_prefix}_{frame_name}.png")
+        if linearize_lhs:
+            lhs = srgb_u8_to_linear_u8(lhs)
+        if linearize_rhs:
+            rhs = srgb_u8_to_linear_u8(rhs)
         cropped_lhs = crop_image(lhs, crop)
         cropped_rhs = crop_image(rhs, crop)
         metrics = image_metrics(cropped_lhs, cropped_rhs)
@@ -179,6 +195,7 @@ def main() -> None:
                 "live_brush_offscreen",
                 "live_rerun_compute_view_vs_brush_offscreen",
                 DEFAULT_LIVE_CROP,
+                linearize_lhs=True,
             ),
             "offscreen_rerun_vs_brush_offscreen": compare_family(
                 args.input_dir,

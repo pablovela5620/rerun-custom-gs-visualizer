@@ -1311,3 +1311,76 @@ The most important conclusion from the latest runs is that the architecture is n
       - live swapchain/sRGB handling
       - blend state / premultiplication behavior
       - any difference between the live compute path and the trusted offscreen reference math
+
+## Latest update
+
+- The live color/tone mismatch investigation is now grounded in a better measurement path.
+  - `compare-chair` and `compare-chair-orbit` no longer rely on X11 window grabs for the Rerun
+    side.
+  - `src/app.rs` now supports `--capture-view-screenshot`, which uses Rerun's own per-view
+    screenshot export for the active Spatial3D view.
+  - The live comparison scripts now launch the viewer under `xvfb` only to host the native window,
+    but the captured image comes from Rerun itself.
+
+- The earlier "colors look wrong" report was largely a comparison-path bug, not a renderer-math
+  bug.
+  - Rerun's saved live-view PNGs are display-encoded.
+  - Brush's offscreen output is already the correct reference for direct image comparison.
+  - The metric scripts now linearize the saved Rerun view screenshots before computing MAE/PSNR
+    against Brush offscreen renders.
+  - This removed a large artificial color/tone penalty from the live gate.
+
+- Current kept numbers after the direct-view screenshot + linearized live comparison pass:
+  - `pixi run check-example-chair`
+    - `mean_luma=0.0793`
+    - `p99_luma=0.9283`
+    - passes
+  - `pixi run bench-reference`
+    - `renderer_path=compute`
+    - `observed_fps=87.80`
+    - `cpu_submit_fps_estimate=104.32`
+  - `pixi run compare-chair`
+    - `rerun_compute_view_vs_rerun_cpu_view cropped MAE=1.005`
+    - `rerun_compute_view_vs_brush_offscreen cropped MAE=2.004`
+    - `rerun_cpu_view_vs_brush_offscreen cropped MAE=1.625`
+  - `pixi run compare-chair-offscreen`
+    - `MAE=0.490`
+    - `PSNR=38.272 dB`
+  - `pixi run compare-chair-orbit`
+    - `live_rerun_compute_view_vs_brush_offscreen mean_mae=1.575`
+    - `live_rerun_compute_view_vs_brush_offscreen max_mae=2.207`
+    - `offscreen_rerun_vs_brush_offscreen mean_mae=0.521`
+    - `offscreen_rerun_vs_brush_offscreen max_mae=0.647`
+    - `offscreen_rerun_vs_brush_offscreen mean_psnr=37.049 dB`
+    - `offscreen_rerun_vs_brush_offscreen min_psnr=31.729 dB`
+
+- Delta from the previous kept live gate:
+  - `compare-chair` main live parity metric improved from `14.168 MAE` to `2.004 MAE`.
+  - `compare-chair-orbit` main live parity metric improved from `14.277 mean MAE` to
+    `1.575 mean MAE`.
+  - This was not a shader or raster rewrite.
+  - It came from measuring the live path correctly:
+    - direct per-view screenshots
+    - linear-space comparison
+
+- Validation state:
+  - `pixi run validate-reference-strong` now passes end to end on this Linux/5090 machine with:
+    - black-screen smoke check
+    - `observed_fps >= 75`
+    - offscreen single-frame parity
+    - live single-frame parity
+    - offscreen orbit parity
+    - live orbit parity
+
+- Updated conclusion:
+  - The chair reference is now in a good parity state for the current stable renderer path.
+  - The offscreen oracle remains the real renderer correctness test.
+  - The live viewer parity gate is now credible enough to catch regressions without over-penalizing
+    color-space and capture-path differences.
+  - If more Brush pipeline work resumes later, every step should continue to hold:
+    - `pixi run example-chair`
+    - `pixi run bench-reference`
+    - `pixi run compare-chair`
+    - `pixi run compare-chair-offscreen`
+    - `pixi run compare-chair-orbit`
+    - `pixi run validate-reference-strong`

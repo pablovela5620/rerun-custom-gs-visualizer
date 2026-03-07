@@ -60,6 +60,16 @@ def load_rgb_image(path: Path) -> np.ndarray:
     return np.frombuffer(raw, dtype=np.uint8).reshape(height, width, 3).astype(np.float32)
 
 
+def srgb_u8_to_linear_u8(image: np.ndarray) -> np.ndarray:
+    normalized = np.clip(image / 255.0, 0.0, 1.0)
+    linear = np.where(
+        normalized <= 0.04045,
+        normalized / 12.92,
+        ((normalized + 0.055) / 1.055) ** 2.4,
+    )
+    return linear * 255.0
+
+
 def write_rgb_image(path: Path, image: np.ndarray) -> None:
     height, width, _ = image.shape
     subprocess.run(
@@ -205,15 +215,25 @@ def main() -> None:
         default=[],
         help="Extra note to include in the output JSON",
     )
+    parser.add_argument(
+        "--linearize-image",
+        action="append",
+        default=[],
+        help="Image filename to linearize from sRGB before comparison",
+    )
     args = parser.parse_args()
 
     input_dir = args.input_dir
     pairs = args.pair or DEFAULT_PAIRS
+    linearize = set(args.linearize_image)
     images: dict[str, np.ndarray] = {}
     for _, lhs_name, rhs_name in pairs:
         for image_name in (lhs_name, rhs_name):
             if image_name not in images:
-                images[image_name] = load_rgb_image(input_dir / image_name)
+                image = load_rgb_image(input_dir / image_name)
+                if image_name in linearize:
+                    image = srgb_u8_to_linear_u8(image)
+                images[image_name] = image
 
     shapes = {name: image.shape for name, image in images.items()}
     if len(set(shapes.values())) != 1:
@@ -239,7 +259,12 @@ def main() -> None:
             name: compare_pair(name, images[lhs_name], images[rhs_name], input_dir, args.crop)
             for name, lhs_name, rhs_name in pairs
         },
-        "notes": args.note or DEFAULT_NOTES,
+        "notes": (args.note or DEFAULT_NOTES)
+        + (
+            [f"These images were linearized from sRGB before comparison: {sorted(linearize)}"]
+            if linearize
+            else []
+        ),
     }
 
     metrics_path = args.output_json or (input_dir / "metrics.json")
