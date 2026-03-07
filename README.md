@@ -65,6 +65,9 @@ The runtime flow is:
 
 For the module map and deeper renderer notes, see [docs/architecture.md](docs/architecture.md).
 
+For the longer-term separation plan toward Python logging and possible upstream Rerun integration,
+see [docs/python_splats_plan.md](docs/python_splats_plan.md).
+
 ## Core commands
 
 These are the commands a new engineer usually needs:
