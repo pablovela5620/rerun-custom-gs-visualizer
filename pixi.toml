@@ -91,6 +91,9 @@ cmd = "cargo run --manifest-path third_party/brush/Cargo.toml --locked --release
 [tasks.compare-chair-offscreen]
 cmd = "scripts/compare-chair-offscreen.sh"
 
+[tasks.compare-sh-fixtures]
+cmd = "scripts/compare-sh-fixtures.sh"
+
 [tasks.check-example-chair]
 cmd = "scripts/check-example-chair.sh"
 
@@ -99,12 +102,12 @@ depends-on = ["download-bedroom-example"]
 cmd = "scripts/check-example-bedroom-compute.sh"
 
 [tasks.validate-reference]
-depends-on = ["check-example-chair", "bench-reference", "compare-chair-offscreen", "compare-chair"]
-cmd = "python scripts/validate-reference.py"
+depends-on = ["check-example-chair", "bench-reference", "compare-chair-offscreen", "compare-chair", "compare-sh-fixtures"]
+cmd = "python scripts/validate-reference.py --sh-json .artifacts/render_compare_sh/metrics.json"
 
 [tasks.validate-reference-strong]
-depends-on = ["check-example-chair", "bench-reference", "compare-chair-offscreen", "compare-chair", "compare-chair-orbit"]
-cmd = "python scripts/validate-reference.py --orbit-json .artifacts/render_compare_orbit/metrics.json"
+depends-on = ["check-example-chair", "bench-reference", "compare-chair-offscreen", "compare-chair", "compare-chair-orbit", "compare-sh-fixtures"]
+cmd = "python scripts/validate-reference.py --orbit-json .artifacts/render_compare_orbit/metrics.json --sh-json .artifacts/render_compare_sh/metrics.json"
 
 [tasks.validate-all]
 depends-on = ["validate-reference-strong", "check-example-bedroom-compute"]

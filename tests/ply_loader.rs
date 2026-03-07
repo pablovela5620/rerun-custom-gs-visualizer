@@ -3,7 +3,11 @@ use std::fs;
 use approx::assert_relative_eq;
 use glam::{Quat, Vec3};
 use gsplat_rerun::io::ply::load_gaussian_ply;
-use gsplat_rerun::math::{evaluate_sh_rgb, rgb_to_sh_dc, sigmoid};
+use gsplat_rerun::sh::{evaluate_sh_rgb, rgb_to_sh_dc};
+
+fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
 
 #[test]
 fn decodes_graphdeco_style_ascii_ply() {
@@ -185,4 +189,70 @@ end_header
         plus_x[2] < minus_x[2],
         "expected blue to respond to the coeff-major layout"
     );
+}
+
+#[test]
+fn missing_dc_channels_default_to_neutral_sh_zero() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let path = tmp.path().join("partial_dc.ply");
+
+    let ply = "\
+ply
+format ascii 1.0
+element vertex 1
+property float x
+property float y
+property float z
+property float scale_0
+property float scale_1
+property float scale_2
+property float opacity
+property float rot_0
+property float rot_1
+property float rot_2
+property float rot_3
+property float f_dc_0
+end_header
+0 0 0 0 0 0 0 1 0 0 0 1.0
+";
+    fs::write(&path, ply).expect("write ply");
+
+    let set = load_gaussian_ply(&path).expect("load ply");
+    assert!(set.colors_dc[0][0] > 0.75);
+    assert_relative_eq!(set.colors_dc[0][1], 0.5, epsilon = 1e-6);
+    assert_relative_eq!(set.colors_dc[0][2], 0.5, epsilon = 1e-6);
+}
+
+#[test]
+fn sh_dc_decode_preserves_values_above_one() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let path = tmp.path().join("bright_dc.ply");
+
+    let ply = "\
+ply
+format ascii 1.0
+element vertex 1
+property float x
+property float y
+property float z
+property float scale_0
+property float scale_1
+property float scale_2
+property float opacity
+property float rot_0
+property float rot_1
+property float rot_2
+property float rot_3
+property float f_dc_0
+property float f_dc_1
+property float f_dc_2
+end_header
+0 0 0 0 0 0 0 1 0 0 0 3.0 0.0 0.0
+";
+    fs::write(&path, ply).expect("write ply");
+
+    let set = load_gaussian_ply(&path).expect("load ply");
+    assert!(set.colors_dc[0][0] > 1.0);
+    assert_relative_eq!(set.colors_dc[0][1], 0.5, epsilon = 1e-6);
+    assert_relative_eq!(set.colors_dc[0][2], 0.5, epsilon = 1e-6);
 }

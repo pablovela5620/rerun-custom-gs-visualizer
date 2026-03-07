@@ -1,7 +1,7 @@
 use approx::assert_relative_eq;
 use glam::Vec3;
 
-use gsplat_rerun::math::{
+use gsplat_rerun::sh::{
     evaluate_sh_rgb, rgb_to_sh_dc, sh_coeffs_for_degree, sh_degree_from_coeffs,
 };
 

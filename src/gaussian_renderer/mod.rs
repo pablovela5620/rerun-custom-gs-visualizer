@@ -1,22 +1,32 @@
+//! Thin public facade for the Gaussian renderer.
+//!
+//! The visualizer hands prefiltered batches to [`GaussianDrawData`]. The renderer then chooses
+//! between the CPU reference path and the Brush-inspired compute/tile path, while keeping buffer
+//! reuse and shader setup internal to this module tree.
+
+mod compute;
+mod cpu;
+mod gpu_types;
+
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
-use bytemuck::{Pod, Zeroable};
+use bytemuck::Pod;
 use glam::Vec3;
 use re_renderer::external::smallvec::smallvec;
 use re_renderer::external::wgpu;
 use re_renderer::renderer::{DrawData, DrawDataDrawable, DrawError, DrawInstruction, Renderer};
 
-use crate::math::{
-    build_prepared_splat, evaluate_sh_rgb, project_gaussian_to_ndc, sh_degree_from_coeffs,
+use self::gpu_types as gpu_data;
+use crate::camera::CameraApproximation;
+use crate::projection::SortedSplatIndex;
+use crate::render_state::{
+    REQUESTED_RENDERER_PREFERENCE, RenderControls, RendererDiagnostics, RendererPath,
+    RendererPreference, SHARED_RENDER_STATE,
 };
-use crate::model::{
-    CameraApproximation, REQUESTED_RENDERER_PREFERENCE, RenderControls, RenderGaussianCloud,
-    RenderShCoefficients, RendererDiagnostics, RendererPath, RendererPreference,
-    SHARED_RENDER_STATE, SortedSplatIndex,
-};
+use crate::scene::RenderGaussianCloud;
 
 const PROJECT_WORKGROUP_SIZE: u32 = 128;
 const COMPACTION_WORKGROUP_SIZE: u32 = 256;
@@ -33,180 +43,11 @@ const TILE_WIDTH: u32 = 16;
 const TILE_OFFSET_WORKGROUP_SIZE: u32 = 256;
 const TILE_OFFSET_CHECKS_PER_ITER: u32 = 8;
 const INTERSECTION_READBACK_SLOT_COUNT: usize = 2;
-
-mod gpu_data {
-    use super::*;
-
-    #[repr(C)]
-    #[derive(Clone, Copy, Pod, Zeroable)]
-    pub struct UniformBuffer {
-        pub radius_scale: f32,
-        pub opacity_scale: f32,
-        pub alpha_discard_threshold: f32,
-        pub _pad0: f32,
-        pub end_padding: [re_renderer::wgpu_buffer_types::PaddingRow; 15],
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy, Pod, Zeroable)]
-    pub struct ProjectUniformBuffer {
-        pub view_from_world: [[f32; 4]; 4],
-        pub projection_from_view: [[f32; 4]; 4],
-        pub camera_world_position: [f32; 4],
-        pub viewport_and_near: [f32; 4],
-        pub sigma_and_counts: [u32; 4],
-        pub _pad: [[u32; 4]; 1],
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy, Debug, Pod, Zeroable)]
-    pub struct ScanUniformBuffer {
-        pub total_selected: u32,
-        pub block_count: u32,
-        pub _pad: [u32; 2],
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy, Debug, Pod, Zeroable)]
-    pub struct SortUniformBuffer {
-        pub shift: u32,
-        pub total_keys_unused: u32,
-        pub _pad: [u32; 2],
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy, Debug, Pod, Zeroable)]
-    pub struct MapUniformBuffer {
-        pub total_selected: u32,
-        pub intersection_capacity: u32,
-        pub tile_bounds_x: u32,
-        pub tile_bounds_y: u32,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy, Debug, Pod, Zeroable)]
-    pub struct RasterUniformBuffer {
-        pub tile_bounds: [u32; 2],
-        pub img_size: [u32; 2],
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy, Debug, Pod, Zeroable)]
-    pub struct DrawIndirectArgs {
-        pub vertex_count: u32,
-        pub instance_count: u32,
-        pub first_vertex: u32,
-        pub first_instance: u32,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy, Debug, Pod, Zeroable)]
-    pub struct InstanceData {
-        pub center_ndc: [f32; 2],
-        pub ndc_depth: f32,
-        pub radius_ndc: f32,
-        pub inv_cov_ndc_xx_xy_yy_pad: [f32; 4],
-        pub color_opacity: [f32; 4],
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy, Debug, Pod, Zeroable)]
-    pub struct TileProjectedSplat {
-        pub xy_px: [f32; 2],
-        pub _pad0: [f32; 2],
-        pub conic_xyy_opacity: [f32; 4],
-        pub color_rgba: [f32; 4],
-        pub tile_bbox_min_max: [u32; 4],
-    }
-
-    impl InstanceData {
-        pub fn from_prepared(prepared: crate::model::PreparedSplat) -> Self {
-            Self {
-                center_ndc: prepared.center_ndc.to_array(),
-                ndc_depth: prepared.ndc_depth,
-                radius_ndc: prepared.radius_ndc,
-                inv_cov_ndc_xx_xy_yy_pad: [
-                    prepared.inv_cov_ndc_xx_xy_yy[0],
-                    prepared.inv_cov_ndc_xx_xy_yy[1],
-                    prepared.inv_cov_ndc_xx_xy_yy[2],
-                    0.0,
-                ],
-                color_opacity: [
-                    prepared.color_rgb[0],
-                    prepared.color_rgb[1],
-                    prepared.color_rgb[2],
-                    prepared.opacity,
-                ],
-            }
-        }
-
-        pub fn vertex_buffer_layout() -> re_renderer::VertexBufferLayout {
-            re_renderer::VertexBufferLayout {
-                array_stride: std::mem::size_of::<Self>() as u64,
-                step_mode: wgpu::VertexStepMode::Instance,
-                attributes: smallvec![
-                    wgpu::VertexAttribute {
-                        format: wgpu::VertexFormat::Float32x2,
-                        offset: 0,
-                        shader_location: 0,
-                    },
-                    wgpu::VertexAttribute {
-                        format: wgpu::VertexFormat::Float32,
-                        offset: 8,
-                        shader_location: 1,
-                    },
-                    wgpu::VertexAttribute {
-                        format: wgpu::VertexFormat::Float32,
-                        offset: 12,
-                        shader_location: 2,
-                    },
-                    wgpu::VertexAttribute {
-                        format: wgpu::VertexFormat::Float32x3,
-                        offset: 16,
-                        shader_location: 3,
-                    },
-                    wgpu::VertexAttribute {
-                        format: wgpu::VertexFormat::Float32x4,
-                        offset: 32,
-                        shader_location: 4,
-                    },
-                ],
-            }
-        }
-    }
-}
+const RASTER_TEXTURE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 #[cfg(test)]
 mod tests {
-    use super::gpu_data::{InstanceData, TileProjectedSplat};
-
-    #[test]
-    fn instance_data_offsets_match_vertex_layout() {
-        assert_eq!(std::mem::offset_of!(InstanceData, center_ndc), 0);
-        assert_eq!(std::mem::offset_of!(InstanceData, ndc_depth), 8);
-        assert_eq!(std::mem::offset_of!(InstanceData, radius_ndc), 12);
-        assert_eq!(
-            std::mem::offset_of!(InstanceData, inv_cov_ndc_xx_xy_yy_pad),
-            16
-        );
-        assert_eq!(std::mem::offset_of!(InstanceData, color_opacity), 32);
-        assert_eq!(std::mem::size_of::<InstanceData>(), 48);
-    }
-
-    #[test]
-    fn tile_projected_splat_layout_matches_wgsl_storage_stride() {
-        assert_eq!(std::mem::offset_of!(TileProjectedSplat, xy_px), 0);
-        assert_eq!(
-            std::mem::offset_of!(TileProjectedSplat, conic_xyy_opacity),
-            16
-        );
-        assert_eq!(std::mem::offset_of!(TileProjectedSplat, color_rgba), 32);
-        assert_eq!(
-            std::mem::offset_of!(TileProjectedSplat, tile_bbox_min_max),
-            48
-        );
-        assert_eq!(std::mem::size_of::<TileProjectedSplat>(), 64);
-    }
+    use crate::render_state::DEFAULT_MAX_SPLATS_RENDERED;
 
     #[test]
     fn dispatch_grid_tiles_large_1d_workloads() {
@@ -234,9 +75,9 @@ mod tests {
     #[test]
     fn compaction_limit_covers_default_render_cap() {
         let limit = std::hint::black_box(super::intersection_capacity_for_instances(
-            crate::model::DEFAULT_MAX_SPLATS_RENDERED,
+            DEFAULT_MAX_SPLATS_RENDERED,
         ));
-        assert!(limit >= crate::model::DEFAULT_MAX_SPLATS_RENDERED);
+        assert!(limit >= DEFAULT_MAX_SPLATS_RENDERED);
     }
 
     #[test]
@@ -571,516 +412,6 @@ impl GaussianRenderer {
             visible_indices,
             farthest_depth,
         )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn prepare_compute_batch(
-        &self,
-        ctx: &re_renderer::RenderContext,
-        label: &str,
-        controls: &RenderControls,
-        cloud: &Arc<RenderGaussianCloud>,
-        camera: &CameraApproximation,
-        visible_indices: &[SortedSplatIndex],
-        farthest_depth: f32,
-    ) -> PreparedBatch {
-        // Live compute path: CPU still chooses the depth-sorted candidate list, but Brush-style
-        // GPU passes own the exact projection, tile mapping, tile sorting, tile raster, and the
-        // final fullscreen composite.
-        let upload_start = Instant::now();
-        let mut cache = self.batch_cache.lock().unwrap();
-        let resources = cache.entry(label.to_owned()).or_insert_with(|| {
-            self.create_batch_resources(ctx, label, cloud, visible_indices.len().max(1))
-        });
-        let pipelines = self
-            .compute_pipelines
-            .as_ref()
-            .expect("compute pipelines should exist when compute mode is enabled");
-        let selected_limit = visible_indices.len().max(1);
-
-        if resources.instance_capacity < selected_limit {
-            self.grow_instance_buffer(ctx, label, resources, selected_limit);
-        }
-        let compute = resources
-            .compute
-            .as_mut()
-            .expect("compute resources should exist when compute pipelines are enabled");
-        self.process_intersection_count_readbacks(ctx, label, compute, &resources.instance_buffer);
-        self.ensure_tile_raster_resources(
-            ctx,
-            label,
-            compute,
-            &resources.instance_buffer,
-            camera.viewport_size_px,
-        );
-
-        let render_uniform = gpu_data::UniformBuffer {
-            radius_scale: controls.radius_scale,
-            opacity_scale: controls.opacity_scale,
-            alpha_discard_threshold: controls.alpha_discard_threshold,
-            _pad0: 0.0,
-            end_padding: [re_renderer::wgpu_buffer_types::PaddingRow::default(); 15],
-        };
-        let coeffs_per_channel = cloud
-            .sh_coeffs
-            .as_ref()
-            .map_or(0_u32, |sh| sh.coeffs_per_channel as u32);
-        let sh_degree = sh_degree_from_coeffs(coeffs_per_channel as usize).unwrap_or(0);
-        let block_count = compaction_block_count(selected_limit) as u32;
-        let tile_bounds = calc_tile_bounds(camera.viewport_size_px);
-        let project_uniform = gpu_data::ProjectUniformBuffer {
-            view_from_world: glam::Mat4::from(camera.view_from_world).to_cols_array_2d(),
-            projection_from_view: camera.projection_from_view.to_cols_array_2d(),
-            camera_world_position: camera.world_position.extend(0.0).to_array(),
-            viewport_and_near: [
-                camera.viewport_size_px.x,
-                camera.viewport_size_px.y,
-                camera.near_plane,
-                controls.min_radius_px,
-            ],
-            sigma_and_counts: [
-                controls.sigma_coverage.to_bits(),
-                selected_limit as u32,
-                coeffs_per_channel,
-                sh_degree,
-            ],
-            _pad: [[
-                u32::from(cloud.sh_coeffs.is_some()),
-                controls.opacity_scale.to_bits(),
-                controls.max_splats_rendered.min(u32::MAX as usize) as u32,
-                0,
-            ]],
-        };
-        let scan_uniform = gpu_data::ScanUniformBuffer {
-            total_selected: selected_limit as u32,
-            block_count,
-            _pad: [0; 2],
-        };
-        let map_uniform = gpu_data::MapUniformBuffer {
-            total_selected: selected_limit as u32,
-            intersection_capacity: compute.intersection_capacity.min(u32::MAX as usize) as u32,
-            tile_bounds_x: tile_bounds.x,
-            tile_bounds_y: tile_bounds.y,
-        };
-        ctx.queue.write_buffer(
-            &resources.render_uniform_buffer,
-            0,
-            bytemuck::bytes_of(&render_uniform),
-        );
-        ctx.queue.write_buffer(
-            &compute.project_uniform_buffer,
-            0,
-            bytemuck::bytes_of(&project_uniform),
-        );
-        ctx.queue.write_buffer(
-            &compute.scan_uniform_buffer,
-            0,
-            bytemuck::bytes_of(&scan_uniform),
-        );
-        ctx.queue.write_buffer(
-            &compute.map_uniform_buffer,
-            0,
-            bytemuck::bytes_of(&map_uniform),
-        );
-
-        compute.cpu_indices.clear();
-        compute.cpu_indices.reserve(visible_indices.len());
-        // The stable quad path keeps candidates in back-to-front order for fixed-function alpha
-        // blending. The tile raster path follows Brush's front-to-back transmittance model, so
-        // the GPU-visible list needs the inverse ordering here.
-        compute.cpu_indices.extend(
-            visible_indices
-                .iter()
-                .rev()
-                .map(|visible| visible.splat_index),
-        );
-        ctx.queue.write_buffer(
-            &compute.index_buffer,
-            0,
-            bytemuck::cast_slice(compute.cpu_indices.as_slice()),
-        );
-
-        let (project_x, project_y) =
-            dispatch_grid_1d(selected_limit as u32, PROJECT_WORKGROUP_SIZE);
-        {
-            let mut encoder = ctx.active_frame.before_view_builder_encoder.lock();
-            let mut compute_pass = encoder
-                .get()
-                .begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some(label),
-                    timestamp_writes: None,
-                });
-
-            compute_pass.set_pipeline(&pipelines.project_pipeline);
-            compute_pass.set_bind_group(0, compute.project_bind_group.as_ref(), &[]);
-            compute_pass.dispatch_workgroups(project_x, project_y, 1);
-
-            let (scan_x, scan_y) = dispatch_grid_1d(block_count, 1);
-            compute_pass.set_pipeline(&pipelines.scan_blocks_pipeline);
-            compute_pass.set_bind_group(0, compute.tile_count_scan_bind_group.as_ref(), &[]);
-            compute_pass.dispatch_workgroups(scan_x, scan_y, 1);
-
-            compute_pass.set_pipeline(&pipelines.scan_block_sums_pipeline);
-            compute_pass.set_bind_group(
-                0,
-                compute.tile_count_scan_block_sums_bind_group.as_ref(),
-                &[],
-            );
-            compute_pass.dispatch_workgroups(1, 1, 1);
-
-            compute_pass.set_pipeline(&pipelines.map_intersections_pipeline);
-            compute_pass.set_bind_group(0, compute.map_intersections_bind_group.as_ref(), &[]);
-            compute_pass.dispatch_workgroups(project_x, project_y, 1);
-
-            // Dense scenes can overflow the fixed-capacity intersection buffers. The map pass only
-            // materializes the prefix that fits, so clamp the reported total before downstream
-            // sort/raster stages consume it.
-            compute_pass.set_pipeline(&pipelines.clamp_intersection_count_pipeline);
-            compute_pass.set_bind_group(0, compute.map_intersections_bind_group.as_ref(), &[]);
-            compute_pass.dispatch_workgroups(1, 1, 1);
-        }
-
-        if let Some(slot) = compute
-            .intersection_count_readback_slots
-            .iter_mut()
-            .find(|slot| slot.state == IntersectionCountReadbackState::Idle)
-        {
-            *slot.result.lock().unwrap() = None;
-            let mut encoder = ctx.active_frame.before_view_builder_encoder.lock();
-            encoder.get().copy_buffer_to_buffer(
-                &compute.tile_intersection_count_buffer,
-                0,
-                &slot.buffer,
-                0,
-                std::mem::size_of::<gpu_data::DrawIndirectArgs>() as u64,
-            );
-            slot.state = IntersectionCountReadbackState::CopySubmitted;
-        }
-
-        let tile_count_bits =
-            (u32::BITS - (tile_count(tile_bounds).max(1) as u32).leading_zeros()).max(1);
-        let sort_passes = tile_count_bits.div_ceil(4);
-        let (sort_count_x, sort_count_y) =
-            dispatch_grid_for_workgroups(compute.sort_workgroup_count.max(1));
-        let (sort_reduce_x, sort_reduce_y) =
-            dispatch_grid_for_workgroups(compute.sort_reduce_workgroup_count.max(1));
-        for pass_index in 0..sort_passes {
-            let sort_uniform_buffer = Arc::new(ctx.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(&format!("{label}::sort_uniform_pass_{pass_index}")),
-                size: std::mem::size_of::<gpu_data::SortUniformBuffer>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }));
-            let sort_uniform = gpu_data::SortUniformBuffer {
-                shift: pass_index * 4,
-                total_keys_unused: 0,
-                _pad: [0; 2],
-            };
-            ctx.queue
-                .write_buffer(&sort_uniform_buffer, 0, bytemuck::bytes_of(&sort_uniform));
-
-            let use_primary_as_source = pass_index % 2 == 0;
-            let (src_keys_buffer, src_values_buffer, dst_keys_buffer, dst_values_buffer, suffix) =
-                if use_primary_as_source {
-                    (
-                        &compute.tile_id_from_isect_buffer,
-                        &compute.compact_gid_from_isect_buffer,
-                        &compute.sort_keys_buffer,
-                        &compute.sorted_indices_alt_buffer,
-                        "dynamic_sort_primary_to_alt",
-                    )
-                } else {
-                    (
-                        &compute.sort_keys_buffer,
-                        &compute.sorted_indices_alt_buffer,
-                        &compute.tile_id_from_isect_buffer,
-                        &compute.compact_gid_from_isect_buffer,
-                        "dynamic_sort_alt_to_primary",
-                    )
-                };
-            let count_bind_group = self.create_dynamic_sort_count_bind_group(
-                ctx,
-                label,
-                src_keys_buffer,
-                &compute.sort_counts_buffer,
-                &sort_uniform_buffer,
-                &compute.num_intersections_buffer,
-                suffix,
-            );
-            let reduce_bind_group = self.create_dynamic_sort_reduce_bind_group(
-                ctx,
-                label,
-                &compute.sort_counts_buffer,
-                &compute.sort_reduced_buffer,
-                &sort_uniform_buffer,
-                &compute.num_intersections_buffer,
-            );
-            let reduced_total = compute.sort_reduce_workgroup_count.max(1);
-            let reduced_block_count = compaction_block_count(reduced_total as usize) as u32;
-            let sort_scan_uniform_buffer =
-                Arc::new(ctx.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some(&format!("{label}::sort_scan_uniform_pass_{pass_index}")),
-                    size: std::mem::size_of::<gpu_data::ScanUniformBuffer>() as u64,
-                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }));
-            let sort_scan_uniform = gpu_data::ScanUniformBuffer {
-                total_selected: reduced_total,
-                block_count: reduced_block_count,
-                _pad: [0; 2],
-            };
-            ctx.queue.write_buffer(
-                &sort_scan_uniform_buffer,
-                0,
-                bytemuck::bytes_of(&sort_scan_uniform),
-            );
-            let scan_blocks_bind_group = self.create_scan_bind_group(
-                ctx,
-                label,
-                &compute.sort_reduced_buffer,
-                &compute.sort_scan_offsets_buffer,
-                &compute.sort_scan_block_offsets_buffer,
-                &sort_scan_uniform_buffer,
-            );
-            let scan_block_sums_bind_group = self.create_scan_block_sums_bind_group(
-                ctx,
-                label,
-                &compute.sort_scan_block_offsets_buffer,
-                &compute.sort_scan_totals_buffer,
-                &sort_scan_uniform_buffer,
-            );
-            let scan_compose_bind_group = self.create_dynamic_sort_scan_compose_bind_group(
-                ctx,
-                label,
-                &compute.sort_scan_offsets_buffer,
-                &compute.sort_scan_block_offsets_buffer,
-                &compute.sort_reduced_buffer,
-                &sort_scan_uniform_buffer,
-                suffix,
-            );
-            let scan_add_bind_group = self.create_dynamic_sort_scan_add_bind_group(
-                ctx,
-                label,
-                &compute.sort_reduced_buffer,
-                &compute.sort_counts_buffer,
-                &sort_uniform_buffer,
-                &compute.num_intersections_buffer,
-            );
-            let scatter_bind_group = self.create_dynamic_sort_scatter_bind_group(
-                ctx,
-                label,
-                src_keys_buffer,
-                src_values_buffer,
-                &compute.sort_counts_buffer,
-                dst_keys_buffer,
-                dst_values_buffer,
-                &sort_uniform_buffer,
-                &compute.num_intersections_buffer,
-                suffix,
-            );
-            let (sort_scan_blocks_x, sort_scan_blocks_y) = dispatch_grid_1d(reduced_block_count, 1);
-            let (sort_scan_compose_x, sort_scan_compose_y) =
-                dispatch_grid_1d(reduced_total, SORT_WORKGROUP_SIZE);
-
-            let mut encoder = ctx.active_frame.before_view_builder_encoder.lock();
-            let mut compute_pass = encoder
-                .get()
-                .begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("gaussian_dynamic_sort"),
-                    timestamp_writes: None,
-                });
-            compute_pass.set_pipeline(&pipelines.dynamic_sort_count_pipeline);
-            compute_pass.set_bind_group(0, &count_bind_group, &[]);
-            compute_pass.dispatch_workgroups(sort_count_x, sort_count_y, 1);
-
-            compute_pass.set_pipeline(&pipelines.dynamic_sort_reduce_pipeline);
-            compute_pass.set_bind_group(0, &reduce_bind_group, &[]);
-            compute_pass.dispatch_workgroups(sort_reduce_x, sort_reduce_y, 1);
-
-            compute_pass.set_pipeline(&pipelines.scan_blocks_pipeline);
-            compute_pass.set_bind_group(0, &scan_blocks_bind_group, &[]);
-            compute_pass.dispatch_workgroups(sort_scan_blocks_x, sort_scan_blocks_y, 1);
-
-            compute_pass.set_pipeline(&pipelines.scan_block_sums_pipeline);
-            compute_pass.set_bind_group(0, &scan_block_sums_bind_group, &[]);
-            compute_pass.dispatch_workgroups(1, 1, 1);
-
-            compute_pass.set_pipeline(&pipelines.dynamic_sort_scan_compose_pipeline);
-            compute_pass.set_bind_group(0, &scan_compose_bind_group, &[]);
-            compute_pass.dispatch_workgroups(sort_scan_compose_x, sort_scan_compose_y, 1);
-
-            compute_pass.set_pipeline(&pipelines.dynamic_sort_scan_add_pipeline);
-            compute_pass.set_bind_group(0, &scan_add_bind_group, &[]);
-            compute_pass.dispatch_workgroups(sort_reduce_x, sort_reduce_y, 1);
-
-            compute_pass.set_pipeline(&pipelines.dynamic_sort_scatter_pipeline);
-            compute_pass.set_bind_group(0, &scatter_bind_group, &[]);
-            compute_pass.dispatch_workgroups(sort_count_x, sort_count_y, 1);
-        }
-
-        if sort_passes % 2 == 1 {
-            let bytes = (compute.intersection_capacity * std::mem::size_of::<u32>()) as u64;
-            let mut encoder = ctx.active_frame.before_view_builder_encoder.lock();
-            encoder.get().copy_buffer_to_buffer(
-                &compute.sort_keys_buffer,
-                0,
-                &compute.tile_id_from_isect_buffer,
-                0,
-                bytes,
-            );
-            encoder.get().copy_buffer_to_buffer(
-                &compute.sorted_indices_alt_buffer,
-                0,
-                &compute.compact_gid_from_isect_buffer,
-                0,
-                bytes,
-            );
-        }
-
-        {
-            let mut encoder = ctx.active_frame.before_view_builder_encoder.lock();
-            encoder
-                .get()
-                .clear_buffer(&compute.tile_offsets_buffer, 0, None);
-            let tile_offset_elements = (compute.intersection_capacity.max(1)) as u32;
-            let (tile_offset_x, tile_offset_y) = dispatch_grid_1d(
-                tile_offset_elements,
-                TILE_OFFSET_WORKGROUP_SIZE * TILE_OFFSET_CHECKS_PER_ITER,
-            );
-            let mut compute_pass = encoder
-                .get()
-                .begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("gaussian_tile_offsets"),
-                    timestamp_writes: None,
-                });
-            compute_pass.set_pipeline(&pipelines.tile_offsets_pipeline);
-            compute_pass.set_bind_group(0, compute.tile_offsets_bind_group.as_ref(), &[]);
-            compute_pass.dispatch_workgroups(tile_offset_x, tile_offset_y, 1);
-        }
-
-        {
-            let tile_workgroups = tile_count(tile_bounds).max(1) as u32;
-            let (raster_x, raster_y) = dispatch_grid_for_workgroups(tile_workgroups);
-            let mut encoder = ctx.active_frame.before_view_builder_encoder.lock();
-            let mut compute_pass = encoder
-                .get()
-                .begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("gaussian_rasterize_tiles"),
-                    timestamp_writes: None,
-                });
-            compute_pass.set_pipeline(&pipelines.rasterize_pipeline);
-            compute_pass.set_bind_group(0, compute.rasterize_bind_group.as_ref(), &[]);
-            compute_pass.dispatch_workgroups(raster_x, raster_y, 1);
-        }
-
-        PreparedBatch {
-            batch: Some(GaussianBatch {
-                payload: GaussianBatchPayload::RasterBlit {
-                    composite_bind_group: compute.composite_bind_group.clone(),
-                },
-                farthest_depth,
-            }),
-            upload_ms: upload_start.elapsed().as_secs_f32() * 1000.0,
-            extra_draw_data: None,
-            tile_intersections: compute.latest_intersection_count,
-            intersection_capacity: compute.intersection_capacity,
-            intersection_capacity_saturated: compute.intersection_capacity_saturated,
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn prepare_cpu_batch(
-        &self,
-        ctx: &re_renderer::RenderContext,
-        label: &str,
-        controls: &RenderControls,
-        cloud: &Arc<RenderGaussianCloud>,
-        camera: &CameraApproximation,
-        visible_indices: &[SortedSplatIndex],
-        farthest_depth: f32,
-    ) -> PreparedBatch {
-        let upload_start = Instant::now();
-        let mut cache = self.batch_cache.lock().unwrap();
-        let resources = cache.entry(label.to_owned()).or_insert_with(|| {
-            self.create_batch_resources(ctx, label, cloud, visible_indices.len().max(1))
-        });
-
-        if resources.instance_capacity < visible_indices.len() {
-            self.grow_instance_buffer(ctx, label, resources, visible_indices.len());
-        }
-
-        let render_uniform = gpu_data::UniformBuffer {
-            radius_scale: controls.radius_scale,
-            opacity_scale: controls.opacity_scale,
-            alpha_discard_threshold: controls.alpha_discard_threshold,
-            _pad0: 0.0,
-            end_padding: [re_renderer::wgpu_buffer_types::PaddingRow::default(); 15],
-        };
-        ctx.queue.write_buffer(
-            &resources.render_uniform_buffer,
-            0,
-            bytemuck::bytes_of(&render_uniform),
-        );
-
-        resources.cpu_instances.clear();
-        resources.cpu_instances.reserve(visible_indices.len());
-
-        for visible in visible_indices {
-            let index = visible.splat_index as usize;
-            let base_opacity = cloud.opacities[index].clamp(0.0, 1.0);
-            let effective_opacity = base_opacity * controls.opacity_scale;
-            if effective_opacity <= 0.0 {
-                continue;
-            }
-
-            let Some(projected) = project_gaussian_to_ndc(
-                camera,
-                cloud.means_world[index],
-                cloud.quats[index],
-                cloud.scales[index],
-                effective_opacity,
-                controls.min_radius_px,
-                controls.sigma_coverage,
-            ) else {
-                continue;
-            };
-
-            let color_rgb = cloud
-                .sh_coeffs
-                .as_ref()
-                .and_then(|sh| {
-                    sh_color_for_splat(sh, index, cloud.means_world[index] - camera.world_position)
-                })
-                .unwrap_or(cloud.colors_dc[index]);
-
-            let prepared = build_prepared_splat(projected, color_rgb, base_opacity);
-            resources
-                .cpu_instances
-                .push(gpu_data::InstanceData::from_prepared(prepared));
-        }
-
-        ctx.queue.write_buffer(
-            &resources.instance_buffer,
-            0,
-            bytemuck::cast_slice(resources.cpu_instances.as_slice()),
-        );
-
-        PreparedBatch {
-            batch: Some(GaussianBatch {
-                payload: GaussianBatchPayload::Instances {
-                    render_bind_group: resources.render_bind_group.clone(),
-                    instance_buffer: resources.instance_buffer.clone(),
-                    instance_count: resources.cpu_instances.len() as u32,
-                    indirect_draw_buffer: None,
-                },
-                farthest_depth,
-            }),
-            upload_ms: upload_start.elapsed().as_secs_f32() * 1000.0,
-            extra_draw_data: None,
-            tile_intersections: 0,
-            intersection_capacity: 0,
-            intersection_capacity_saturated: false,
-        }
     }
 
     fn create_batch_resources(
@@ -2543,7 +1874,7 @@ impl Renderer for GaussianRenderer {
                 .create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some("GaussianRenderer::project_compute"),
                     source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!(
-                        "../shader/gaussian_project.wgsl"
+                        "../../shader/gaussian_project.wgsl"
                     ))),
                 });
             let map_shader = ctx
@@ -2551,7 +1882,7 @@ impl Renderer for GaussianRenderer {
                 .create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some("GaussianRenderer::map_intersections_compute"),
                     source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!(
-                        "../shader/gaussian_map_intersections.wgsl"
+                        "../../shader/gaussian_map_intersections.wgsl"
                     ))),
                 });
             let dynamic_sort_shader =
@@ -2559,7 +1890,7 @@ impl Renderer for GaussianRenderer {
                     .create_shader_module(wgpu::ShaderModuleDescriptor {
                         label: Some("GaussianRenderer::dynamic_sort_compute"),
                         source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!(
-                            "../shader/gaussian_dynamic_sort.wgsl"
+                            "../../shader/gaussian_dynamic_sort.wgsl"
                         ))),
                     });
             let tile_offsets_shader =
@@ -2567,7 +1898,7 @@ impl Renderer for GaussianRenderer {
                     .create_shader_module(wgpu::ShaderModuleDescriptor {
                         label: Some("GaussianRenderer::tile_offsets_compute"),
                         source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!(
-                            "../shader/gaussian_tile_offsets.wgsl"
+                            "../../shader/gaussian_tile_offsets.wgsl"
                         ))),
                     });
             let rasterize_shader = ctx
@@ -2575,7 +1906,7 @@ impl Renderer for GaussianRenderer {
                 .create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some("GaussianRenderer::rasterize_compute"),
                     source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!(
-                        "../shader/gaussian_raster_tiles.wgsl"
+                        "../../shader/gaussian_raster_tiles.wgsl"
                     ))),
                 });
             let project_bind_group_layout = Arc::new(ctx.device.create_bind_group_layout(
@@ -2762,7 +2093,7 @@ impl Renderer for GaussianRenderer {
                             visibility: wgpu::ShaderStages::COMPUTE,
                             ty: wgpu::BindingType::StorageTexture {
                                 access: wgpu::StorageTextureAccess::WriteOnly,
-                                format: wgpu::TextureFormat::Rgba8Unorm,
+                                format: RASTER_TEXTURE_FORMAT,
                                 view_dimension: wgpu::TextureViewDimension::D2,
                             },
                             count: None,
@@ -3030,7 +2361,10 @@ fn create_raster_texture(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
+        // Keep the tile-raster intermediate in float space until the fullscreen composite.
+        // The older rgba8 storage target quantized color and alpha before the final blend,
+        // which made the live compute path look flatter than Brush even when SH matched.
+        format: RASTER_TEXTURE_FORMAT,
         usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     }));
@@ -3149,22 +2483,6 @@ fn pack_sh_coefficients(cloud: &RenderGaussianCloud) -> Vec<[f32; 4]> {
         .unwrap_or_else(|| vec![[0.0, 0.0, 0.0, 0.0]])
 }
 
-fn sh_color_for_splat(
-    sh: &RenderShCoefficients,
-    splat_index: usize,
-    view_direction: Vec3,
-) -> Option<[f32; 3]> {
-    let base = splat_index
-        .checked_mul(sh.coeffs_per_channel)?
-        .checked_mul(3)?;
-    let end = base.checked_add(sh.coeffs_per_channel * 3)?;
-    evaluate_sh_rgb(
-        sh.coefficients.get(base..end)?,
-        sh.coeffs_per_channel,
-        view_direction,
-    )
-}
-
 fn next_capacity(required: usize) -> usize {
     required.max(1).next_power_of_two().max(1024)
 }
@@ -3228,13 +2546,13 @@ fn register_embedded_shaders() {
         re_renderer::get_filesystem()
             .create_file(
                 "shader/gaussian_splat.wgsl",
-                include_str!("../shader/gaussian_splat.wgsl").into(),
+                include_str!("../../shader/gaussian_splat.wgsl").into(),
             )
             .expect("failed to register gaussian_splat.wgsl");
         re_renderer::get_filesystem()
             .create_file(
                 "shader/gaussian_composite.wgsl",
-                include_str!("../shader/gaussian_composite.wgsl").into(),
+                include_str!("../../shader/gaussian_composite.wgsl").into(),
             )
             .expect("failed to register gaussian_composite.wgsl");
     });

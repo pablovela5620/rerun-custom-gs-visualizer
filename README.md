@@ -21,34 +21,47 @@ Native Rust Gaussian splat viewer built on top of Rerun 0.30.0. V1 extends the b
 - Exact interoperability with every other transparent primitive in Rerun.
 - COLMAP binary files, rigs, or advanced camera models.
 
-## Renderer overview
+## Render flow
 
-The loader converts every supported input format into a single `GaussianSet` model with means, quaternions, anisotropic scales, opacities, base/DC colors, and optional SH coefficients. Static PLY decoding follows the common GraphDECO/Brush conventions:
+The core path is intentionally small:
+
+1. `io/*` loaders normalize data into a canonical `GaussianSet`.
+2. `GaussianSplats3D` logs that scene into an in-memory Rerun recording.
+3. `gaussian_visualizer` queries the archetype inside Rerun’s built-in `Spatial3DView`.
+4. `gaussian_renderer` chooses the compute tile path or the CPU fallback path.
+5. The final image is composited back into Rerun’s normal 3D view.
+
+Static PLY decoding follows the common GraphDECO/Brush conventions:
 
 - `scale_0..2` are treated as log-scales and decoded with `exp`.
 - `opacity` is treated as a logit and decoded with `sigmoid`.
 - `rot_0..3` are interpreted as quaternion `w, x, y, z`.
-- `f_dc_*` values are converted to RGB using the SH DC constant.
+- `f_dc_*` values are kept in raw SH space until activation and now match Brush's lower-clamp-only
+  behavior.
 - `f_rest_*` values are preserved and evaluated per visible splat using the same SH basis ordering Brush uses.
 
-At render time the custom visualizer queries `GaussianSplats3D` batches from the built-in spatial view, reads the live Spatial3D eye state when available, then:
+At render time the custom visualizer queries `GaussianSplats3D` batches from the built-in spatial
+view, reads the live Spatial3D eye state, and builds a depth-sorted candidate set for the current
+camera. The renderer then does one of two things:
 
-1. Builds a 3D covariance from quaternion plus anisotropic scale.
-2. Uses the CPU to maintain a depth-sorted candidate list for the current camera.
-3. On compute-capable backends, runs exact GPU projection, evaluates SH on GPU, scans tile-hit
-   counts, maps and sorts tile intersections, rasterizes tiles on GPU, and composites the result
-   back into the Spatial3D view.
-4. On constrained backends, falls back to the CPU projection path.
-
-The active renderer path is intentionally staged and explicit:
-
-- CPU coarse candidate cull for the current camera
-- GPU exact projection + SH shading
-- GPU tile intersection build + sort
-- GPU tile raster + composite in Rerun's built-in `Spatial3DView`
-- CPU/instance fallback on constrained backends
+- Compute path: exact GPU projection, SH shading, tile intersection build, tile sort, tile raster,
+  and final composite.
+- CPU fallback: CPU projection into the older instanced-quad path for constrained backends.
 
 When the active `wgpu` backend does not support compute storage buffers for this renderer path, the app automatically falls back to the CPU projection path instead of failing at startup. This keeps the viewer usable on constrained EGL/GLES setups while preserving the compute path on capable Vulkan/Metal/DX12 backends.
+
+## Module map
+
+- `src/app/*`: native app startup, egui controls, benchmark/capture glue, and Rerun blueprint setup
+- `src/scene.rs`: canonical Gaussian scene data and stable entity paths
+- `src/render_state.rs`: viewer controls, diagnostics, and shared UI-facing state
+- `src/camera.rs`: camera approximation data and quaternion normalization
+- `src/projection.rs`: Brush-style CPU projection/reference math
+- `src/sh.rs`: SH decode/evaluation shared by loader/tests/offscreen tools
+- `src/gaussian_visualizer.rs`: Rerun query + candidate building + renderer submission
+- `src/gaussian_renderer/*`: thin renderer facade plus `cpu`, `compute`, and `gpu_types`
+- `src/io/*`: PLY and COLMAP loaders
+- `src/bin/offscreen_render.rs`: direct offscreen oracle for parity testing
 
 ## Pixi setup
 
@@ -61,7 +74,7 @@ pixi run example-chair
 
 Pixi will create the environment automatically on first use.
 
-Core tasks:
+Core commands:
 
 ```bash
 pixi run example-chair
@@ -72,7 +85,7 @@ pixi run view-ply -- /absolute/path/to/scene.ply
 pixi run view-ply-brush -- /absolute/path/to/scene.ply
 ```
 
-Developer tasks:
+Dev / research tooling:
 
 ```bash
 pixi run check
@@ -89,6 +102,7 @@ pixi run bench-reference-cpu
 pixi run compare-chair
 pixi run compare-chair-orbit
 pixi run compare-chair-offscreen
+pixi run compare-sh-fixtures
 pixi run check-example-chair
 pixi run check-example-bedroom-compute
 pixi run example-splat-brush
@@ -247,6 +261,7 @@ Current hard thresholds are:
 - `compare-chair-offscreen`: `PSNR >= 35 dB`
 - `compare-chair-offscreen`: `MAE <= 1.0`
 - `compare-chair`: live single-frame `MAE <= 3.0`
+- `compare-sh-fixtures`: every synthetic SH fixture must stay at `PSNR >= 35 dB` and `MAE <= 1.0`
 
 Run the stronger Linux-only validation, including the 20-view offscreen orbit oracle:
 
@@ -271,6 +286,16 @@ pixi run validate-all
 still include live presentation and swapchain effects, but they now use direct per-view screenshots,
 crop the exact Spatial3D viewport, linearize the saved Rerun PNGs back to linear space for
 comparison, and no longer depend on Brush's live UI chrome.
+
+The dedicated SH oracle is:
+
+```bash
+pixi run compare-sh-fixtures
+```
+
+It renders tiny synthetic SH-only scenes through both this repo's offscreen path and Brush
+offscreen, then compares the outputs numerically. This is the main guardrail for SH/DC decode,
+SH basis ordering, activation placement, and CPU-vs-GPU SH parity.
 
 Render an arbitrary PLY through the repo's offscreen reference path:
 
@@ -373,7 +398,9 @@ The left panel exposes:
 - Only the common static PLY layout is supported in V1.
 - Brush still uses its own renderer and training pipeline, so exact blending and tonality may differ from this viewer even when both consume the same exported SH `.ply`.
 - Dense high-quality exports such as `examples/brush_chair_30000steps.ply` still reveal a background/tone/blending gap versus Brush, but the current CPU and compute Rerun paths now match each other closely again from the shared chair preset.
-- The new offscreen comparison path shows the repo's current CPU reference math is already close to Brush for the shared chair preset; the remaining visible gap is primarily in the live viewer/render path rather than PLY decode or SH math.
+- The new SH fixture oracle shows the repo's SH/DC decode and SH evaluation path is now tightly
+  aligned with Brush. The remaining visible gap is primarily in the live viewer/render path rather
+  than SH math.
 - Some Linux EGL/GLES backends report `max_storage_buffers_per_shader_stage == 0`; those machines now fall back to CPU projection automatically, which is slower than the compute path.
 - The app uses one entity per splat cloud, not per splat.
 

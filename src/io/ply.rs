@@ -5,8 +5,13 @@ use std::path::Path;
 
 use glam::{Quat, Vec3};
 
-use crate::math::{normalize_quat_or_identity, sh_dc_to_rgb, sigmoid};
-use crate::model::{GaussianMetadata, GaussianSet, ShCoefficients};
+use crate::camera::normalize_quat_or_identity;
+use crate::scene::{GaussianMetadata, GaussianSet, ShCoefficients};
+use crate::sh::sh_dc_to_rgb;
+
+fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum PlyLoadError {
@@ -63,7 +68,7 @@ struct RowAccumulator {
     rotation_wxyz: [f32; 4],
     opacity: f32,
     color_rgb: Option<[f32; 3]>,
-    dc_rgb: Option<[f32; 3]>,
+    dc_coeffs: Option<[f32; 3]>,
     sh_rest: BTreeMap<usize, f32>,
 }
 
@@ -330,9 +335,9 @@ fn apply_value(row: &mut RowAccumulator, property: &Property, value: f32) {
         "rot_1" => row.rotation_wxyz[1] = value,
         "rot_2" => row.rotation_wxyz[2] = value,
         "rot_3" => row.rotation_wxyz[3] = value,
-        "f_dc_0" => row.dc_rgb.get_or_insert([0.5; 3])[0] = value,
-        "f_dc_1" => row.dc_rgb.get_or_insert([0.5; 3])[1] = value,
-        "f_dc_2" => row.dc_rgb.get_or_insert([0.5; 3])[2] = value,
+        "f_dc_0" => row.dc_coeffs.get_or_insert([0.0; 3])[0] = value,
+        "f_dc_1" => row.dc_coeffs.get_or_insert([0.0; 3])[1] = value,
+        "f_dc_2" => row.dc_coeffs.get_or_insert([0.0; 3])[2] = value,
         "red" | "r" => {
             row.color_rgb.get_or_insert([1.0; 3])[0] = normalize_color(value, property.scalar_type)
         }
@@ -373,8 +378,8 @@ fn push_row(
     ));
 
     let scales = row.log_scale.exp();
-    let color_rgb = if let Some(dc_rgb) = row.dc_rgb {
-        sh_dc_to_rgb(dc_rgb)
+    let color_rgb = if let Some(dc_coeffs) = row.dc_coeffs {
+        sh_dc_to_rgb(dc_coeffs)
     } else {
         row.color_rgb.unwrap_or([1.0, 1.0, 1.0])
     };
@@ -385,12 +390,12 @@ fn push_row(
     set.opacities.push(sigmoid(row.opacity).clamp(0.0, 1.0));
     set.colors_dc.push(color_rgb);
 
-    if !row.sh_rest.is_empty() || row.dc_rgb.is_some() {
+    if !row.sh_rest.is_empty() || row.dc_coeffs.is_some() {
         let extra_coeffs = row.sh_rest.len() / 3;
         let row_coeffs_per_channel = extra_coeffs + 1;
         *coeffs_per_channel = (*coeffs_per_channel).max(row_coeffs_per_channel);
 
-        let dc = row.dc_rgb.unwrap_or([0.0, 0.0, 0.0]);
+        let dc = row.dc_coeffs.unwrap_or([0.0, 0.0, 0.0]);
         sh_coefficients.extend_from_slice(&dc);
         for coeff_index in 0..extra_coeffs {
             let red_index = coeff_index;

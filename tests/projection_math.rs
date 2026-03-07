@@ -1,6 +1,7 @@
 use approx::assert_relative_eq;
 use glam::{Quat, Vec2, Vec3};
-use gsplat_rerun::math::{make_camera_approximation, project_gaussian_to_ndc};
+use gsplat_rerun::camera::make_camera_approximation;
+use gsplat_rerun::projection::project_gaussian_to_ndc;
 
 #[test]
 fn projected_covariance_is_regularized_and_finite() {

@@ -9,6 +9,8 @@ from pathlib import Path
 DEFAULT_MIN_OBSERVED_FPS = 75.0
 DEFAULT_MIN_OFFSCREEN_PSNR = 35.0
 DEFAULT_MAX_OFFSCREEN_MAE = 1.0
+DEFAULT_MIN_SH_FIXTURE_PSNR = 35.0
+DEFAULT_MAX_SH_FIXTURE_MAE = 1.0
 DEFAULT_MIN_SMOKE_MEAN_LUMA = 0.03
 DEFAULT_MAX_LIVE_SINGLE_MAE = 3.0
 DEFAULT_MIN_ORBIT_OFFSCREEN_MEAN_PSNR = 35.0
@@ -34,6 +36,11 @@ def main() -> None:
         default=Path(".artifacts/render_compare_offscreen/metrics.json"),
     )
     parser.add_argument(
+        "--sh-json",
+        type=Path,
+        default=None,
+    )
+    parser.add_argument(
         "--live-json",
         type=Path,
         default=Path(".artifacts/render_compare/metrics.json"),
@@ -51,6 +58,16 @@ def main() -> None:
     parser.add_argument("--min-observed-fps", type=float, default=DEFAULT_MIN_OBSERVED_FPS)
     parser.add_argument("--min-offscreen-psnr", type=float, default=DEFAULT_MIN_OFFSCREEN_PSNR)
     parser.add_argument("--max-offscreen-mae", type=float, default=DEFAULT_MAX_OFFSCREEN_MAE)
+    parser.add_argument(
+        "--min-sh-fixture-psnr",
+        type=float,
+        default=DEFAULT_MIN_SH_FIXTURE_PSNR,
+    )
+    parser.add_argument(
+        "--max-sh-fixture-mae",
+        type=float,
+        default=DEFAULT_MAX_SH_FIXTURE_MAE,
+    )
     parser.add_argument("--min-smoke-mean-luma", type=float, default=DEFAULT_MIN_SMOKE_MEAN_LUMA)
     parser.add_argument("--max-live-single-mae", type=float, default=DEFAULT_MAX_LIVE_SINGLE_MAE)
     parser.add_argument(
@@ -77,6 +94,7 @@ def main() -> None:
 
     bench = load_json(args.bench_json)
     offscreen = load_json(args.offscreen_json)
+    sh_metrics = load_json(args.sh_json) if args.sh_json is not None else None
     live = load_json(args.live_json)
     smoke = load_json(args.smoke_json)
 
@@ -93,6 +111,7 @@ def main() -> None:
     orbit_live_max_mae = None
     orbit_mean_psnr = None
     orbit_max_mae = None
+    sh_fixture_summary = None
 
     if args.orbit_json is not None:
         orbit = load_json(args.orbit_json)
@@ -102,6 +121,18 @@ def main() -> None:
         orbit_live_max_mae = float(orbit_live_summary["max_mae"])
         orbit_mean_psnr = float(orbit_summary["mean_psnr_db"])
         orbit_max_mae = float(orbit_summary["max_mae"])
+
+    if sh_metrics is not None:
+        sh_fixture_summary = []
+        for name, pair in sh_metrics["pairs"].items():
+            full = pair["full_frame"]
+            sh_fixture_summary.append(
+                (
+                    name,
+                    float(full["psnr_db"]),
+                    float(full["mae"]),
+                )
+            )
 
     failures: list[str] = []
     if not smoke_passed:
@@ -124,6 +155,16 @@ def main() -> None:
         failures.append(
             f"offscreen_mae {offscreen_mae:.3f} > allowed {args.max_offscreen_mae:.3f}"
         )
+    if sh_fixture_summary is not None:
+        for name, psnr, mae in sh_fixture_summary:
+            if psnr < args.min_sh_fixture_psnr:
+                failures.append(
+                    f"{name}_psnr {psnr:.3f} < required {args.min_sh_fixture_psnr:.3f}"
+                )
+            if mae > args.max_sh_fixture_mae:
+                failures.append(
+                    f"{name}_mae {mae:.3f} > allowed {args.max_sh_fixture_mae:.3f}"
+                )
     if live_single_mae > args.max_live_single_mae:
         failures.append(
             f"live_single_mae {live_single_mae:.3f} > allowed {args.max_live_single_mae:.3f}"
@@ -154,6 +195,12 @@ def main() -> None:
         f" offscreen_mae={offscreen_mae:.3f},"
         f" live_single_mae={live_single_mae:.3f}"
     )
+    if sh_fixture_summary:
+        sh_summary = ", ".join(
+            f"{name}:psnr={psnr:.3f}/mae={mae:.3f}"
+            for name, psnr, mae in sh_fixture_summary
+        )
+        summary += f", sh_fixtures=[{sh_summary}]"
     if (
         orbit_mean_psnr is not None
         and orbit_max_mae is not None

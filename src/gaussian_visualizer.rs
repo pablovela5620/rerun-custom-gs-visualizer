@@ -1,3 +1,9 @@
+//! Rerun-facing visualizer glue.
+//!
+//! This module stays conceptually close to the official custom visualizer example: query the
+//! `GaussianSplats3D` archetype, build a renderer-facing cloud, compute the current candidate
+//! set, and submit batches to [`GaussianDrawData`].
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -16,13 +22,13 @@ use re_viewer_context::{
 use re_viewport_blueprint::ViewProperty;
 use rerun::Archetype as _;
 
+use crate::camera::{CameraApproximation, make_camera_approximation, normalize_quat_or_identity};
 use crate::gaussian_archetype::GaussianSplats3D;
 use crate::gaussian_renderer::GaussianDrawData;
-use crate::math::{make_camera_approximation, normalize_quat_or_identity, sh_degree_from_coeffs};
-use crate::model::{
-    CameraApproximation, FrameTimingStats, RenderGaussianCloud, RenderMode, RenderShCoefficients,
-    SHARED_RENDER_STATE, SortedSplatIndex,
-};
+use crate::projection::SortedSplatIndex;
+use crate::render_state::{FrameTimingStats, RenderControls, RenderMode, SHARED_RENDER_STATE};
+use crate::scene::{RenderGaussianCloud, RenderShCoefficients};
+use crate::sh::sh_degree_from_coeffs;
 
 const PARALLEL_SPLAT_THRESHOLD: usize = 16_384;
 
@@ -84,7 +90,7 @@ impl CloudDataSignature {
 }
 
 impl VisibilitySignature {
-    fn new(camera: &CameraApproximation, controls: &crate::model::RenderControls) -> Self {
+    fn new(camera: &CameraApproximation, controls: &RenderControls) -> Self {
         Self {
             camera: CameraSignature::from_camera(camera),
             controls: ControlsSignature {
@@ -391,7 +397,7 @@ fn rebuild_visible_indices(
     visible_indices: &mut Vec<SortedSplatIndex>,
     cloud: &RenderGaussianCloud,
     camera: &CameraApproximation,
-    controls: &crate::model::RenderControls,
+    controls: &RenderControls,
     use_gpu_projection: bool,
     timings: &mut FrameTimingStats,
 ) -> (usize, f32) {
@@ -421,7 +427,7 @@ fn rebuild_compute_candidates(
     visible_indices: &mut Vec<SortedSplatIndex>,
     cloud: &RenderGaussianCloud,
     camera: &CameraApproximation,
-    controls: &crate::model::RenderControls,
+    controls: &RenderControls,
 ) {
     let clip_margin = 1.5_f32;
     collect_visible_indices(
@@ -462,7 +468,7 @@ fn rebuild_cpu_projected_visibility(
     visible_indices: &mut Vec<SortedSplatIndex>,
     cloud: &RenderGaussianCloud,
     camera: &CameraApproximation,
-    controls: &crate::model::RenderControls,
+    controls: &RenderControls,
 ) {
     let tan_half_fov_y = (camera.vertical_fov * 0.5).tan().max(1e-6);
     let focal_y = 1.0 / tan_half_fov_y;

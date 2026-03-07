@@ -226,7 +226,11 @@ fn run_dynamic_sort(
     });
     let scan_block_sums_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("sort_scan_block_sums_bgl"),
-        entries: &[storage_rw_entry(24), storage_rw_entry(25), uniform_entry(26)],
+        entries: &[
+            storage_rw_entry(24),
+            storage_rw_entry(25),
+            uniform_entry(26),
+        ],
     });
     let scan_compose_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("sort_scan_compose_bgl"),

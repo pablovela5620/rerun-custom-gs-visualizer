@@ -2,14 +2,14 @@ use std::path::PathBuf;
 
 use clap::Parser;
 use glam::Vec2;
+use gsplat_rerun::camera::make_camera_approximation;
 use gsplat_rerun::camera_preset::CameraPreset;
 use gsplat_rerun::io::ply::load_gaussian_ply;
-use gsplat_rerun::math::{
-    build_prepared_splat, evaluate_sh_rgb, make_camera_approximation, project_gaussian_to_ndc,
+use gsplat_rerun::projection::{PreparedSplat, build_prepared_splat, project_gaussian_to_ndc};
+use gsplat_rerun::render_state::{
+    DEFAULT_ALPHA_DISCARD, DEFAULT_MIN_RADIUS_PX, DEFAULT_SIGMA_COVERAGE,
 };
-use gsplat_rerun::model::{
-    DEFAULT_ALPHA_DISCARD, DEFAULT_MIN_RADIUS_PX, DEFAULT_SIGMA_COVERAGE, PreparedSplat,
-};
+use gsplat_rerun::sh::evaluate_sh_rgb;
 use image::{Rgb, RgbImage};
 
 #[derive(Parser, Debug)]

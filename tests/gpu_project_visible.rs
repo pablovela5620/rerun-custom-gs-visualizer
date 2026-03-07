@@ -1,6 +1,7 @@
 use std::sync::mpsc;
 
 use bytemuck::{Pod, Zeroable};
+use gsplat_rerun::sh::{evaluate_sh_rgb, rgb_to_sh_dc};
 use wgpu::util::DeviceExt;
 
 #[repr(C)]
@@ -262,6 +263,196 @@ async fn gaussian_project_shader_projects_centered_splat() {
     assert!((tile_splats[0].xy_px[0] - 200.0).abs() < 2.0);
     assert!((tile_splats[0].xy_px[1] - 200.0).abs() < 2.0);
     assert!(hit_counts[0] > 0);
+}
+
+#[tokio::test]
+async fn gaussian_project_shader_shading_matches_cpu_reference() {
+    let Some((device, queue)) = request_test_device().await else {
+        eprintln!("Skipping gpu SH parity test: no compatible adapter/device");
+        return;
+    };
+
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("gaussian_project_sh_test_shader"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("../shader/gaussian_project.wgsl").into()),
+    });
+
+    let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("gaussian_project_sh_test_bgl"),
+        entries: &[
+            storage_ro_entry(0),
+            storage_ro_entry(1),
+            storage_ro_entry(2),
+            storage_ro_entry(3),
+            storage_ro_entry(4),
+            storage_ro_entry(5),
+            storage_rw_entry(6),
+            storage_rw_entry(7),
+            uniform_entry(8),
+            storage_rw_entry(9),
+            storage_rw_entry(10),
+        ],
+    });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("gaussian_project_sh_test_layout"),
+        bind_group_layouts: &[&bind_group_layout],
+        push_constant_ranges: &[],
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("gaussian_project_sh_test_pipeline"),
+        layout: Some(&pipeline_layout),
+        module: &shader,
+        entry_point: Some("project_main"),
+        compilation_options: wgpu::PipelineCompilationOptions::default(),
+        cache: None,
+    });
+
+    let mean_world = [1.0f32, 0.0, -3.0, 0.0];
+    let means = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("means"),
+        contents: bytemuck::cast_slice(&[mean_world]),
+        usage: wgpu::BufferUsages::STORAGE,
+    });
+    let quats = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("quats"),
+        contents: bytemuck::cast_slice(&[[0.0f32, 0.0, 0.0, 1.0]]),
+        usage: wgpu::BufferUsages::STORAGE,
+    });
+    let scales_opacity = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("scales_opacity"),
+        contents: bytemuck::cast_slice(&[[0.1f32, 0.1, 0.1, 0.95]]),
+        usage: wgpu::BufferUsages::STORAGE,
+    });
+    let colors = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("colors"),
+        contents: bytemuck::cast_slice(&[[0.1f32, 0.1, 0.1, 0.0]]),
+        usage: wgpu::BufferUsages::STORAGE,
+    });
+
+    let dc = rgb_to_sh_dc([0.45, 0.5, 0.55]);
+    let coefficients = vec![
+        dc[0], dc[1], dc[2], //
+        0.0, 0.0, 0.0, //
+        0.0, 0.0, 0.0, //
+        0.6, -0.15, 0.2,
+    ];
+    let sh_coeffs_payload: Vec<[f32; 4]> = coefficients
+        .chunks_exact(3)
+        .map(|coeff| [coeff[0], coeff[1], coeff[2], 0.0])
+        .collect();
+    let sh_coeffs = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("sh_coeffs"),
+        contents: bytemuck::cast_slice(&sh_coeffs_payload),
+        usage: wgpu::BufferUsages::STORAGE,
+    });
+    let sorted_indices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("sorted_indices"),
+        contents: bytemuck::cast_slice(&[0u32]),
+        usage: wgpu::BufferUsages::STORAGE,
+    });
+    let output_instances = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("output_instances"),
+        size: std::mem::size_of::<InstanceData>() as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let visibility_flags = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("visibility_flags"),
+        size: std::mem::size_of::<u32>() as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let projected_tile_splats = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("projected_tile_splats"),
+        size: std::mem::size_of::<ProjectedTileSplat>() as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let hit_counts = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("tile_hit_counts"),
+        size: std::mem::size_of::<u32>() as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+
+    let viewport = glam::Vec2::new(400.0, 400.0);
+    let projection = glam::Mat4::perspective_infinite_rh(55.0f32.to_radians(), 1.0, 0.01);
+    let uniforms = ProjectUniformBuffer {
+        view_from_world: glam::Mat4::IDENTITY.to_cols_array_2d(),
+        projection_from_view: projection.to_cols_array_2d(),
+        camera_world_position: [0.0, 0.0, 0.0, 0.0],
+        viewport_and_near: [viewport.x, viewport.y, 0.01, 0.35],
+        sigma_and_counts: [3.0f32.to_bits(), 1, 0, 1],
+        pad: [[1, 1.0f32.to_bits(), 0, 0]],
+    };
+    let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("project_uniforms"),
+        contents: bytemuck::bytes_of(&uniforms),
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("gaussian_project_sh_test_bg"),
+        layout: &bind_group_layout,
+        entries: &[
+            storage_binding(0, &means),
+            storage_binding(1, &quats),
+            storage_binding(2, &scales_opacity),
+            storage_binding(3, &colors),
+            storage_binding(4, &sh_coeffs),
+            storage_binding(5, &sorted_indices),
+            storage_binding(6, &output_instances),
+            storage_binding(7, &visibility_flags),
+            uniform_binding(8, &uniform_buffer),
+            storage_binding(9, &projected_tile_splats),
+            storage_binding(10, &hit_counts),
+        ],
+    });
+
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("gaussian_project_sh_test_encoder"),
+    });
+    {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("gaussian_project_sh_test_pass"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+
+    let instance_readback = readback_buffer(
+        &device,
+        &mut encoder,
+        &output_instances,
+        std::mem::size_of::<InstanceData>(),
+    );
+    let visibility_readback = readback_buffer(
+        &device,
+        &mut encoder,
+        &visibility_flags,
+        std::mem::size_of::<u32>(),
+    );
+    queue.submit(Some(encoder.finish()));
+
+    let visibility: Vec<u32> =
+        bytemuck::cast_slice(&read_buffer_blocking(&device, &visibility_readback)).to_vec();
+    let instances: Vec<InstanceData> =
+        bytemuck::cast_slice(&read_buffer_blocking(&device, &instance_readback)).to_vec();
+
+    assert_eq!(visibility[0], 1);
+
+    let expected = evaluate_sh_rgb(
+        &coefficients,
+        4,
+        glam::Vec3::new(mean_world[0], mean_world[1], mean_world[2]),
+    )
+    .expect("cpu sh");
+    assert!((instances[0].color_opacity[0] - expected[0]).abs() < 1e-5);
+    assert!((instances[0].color_opacity[1] - expected[1]).abs() < 1e-5);
+    assert!((instances[0].color_opacity[2] - expected[2]).abs() < 1e-5);
+    assert!((instances[0].color_opacity[3] - 0.95).abs() < 1e-5);
 }
 
 fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {

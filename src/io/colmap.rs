@@ -1,11 +1,45 @@
+//! Minimal COLMAP text loader for camera and sparse-point overlays.
+
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use glam::{Quat, Vec3};
 
-use crate::math::normalize_quat_or_identity;
-use crate::model::{ColmapCamera, ColmapImage, ColmapPoint3D, ColmapScene};
+use crate::camera::normalize_quat_or_identity;
+
+#[derive(Clone, Debug)]
+pub struct ColmapCamera {
+    pub id: u32,
+    pub model: String,
+    pub width: u32,
+    pub height: u32,
+    pub params: Vec<f64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ColmapImage {
+    pub id: u32,
+    pub camera_id: u32,
+    pub name: String,
+    pub world_from_camera_translation: Vec3,
+    pub world_from_camera_rotation: Quat,
+}
+
+#[derive(Clone, Debug)]
+pub struct ColmapPoint3D {
+    pub id: u64,
+    pub position: Vec3,
+    pub color: [u8; 3],
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ColmapScene {
+    pub cameras: Vec<ColmapCamera>,
+    pub images: Vec<ColmapImage>,
+    pub points3d: Vec<ColmapPoint3D>,
+    pub image_root: Option<PathBuf>,
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ColmapLoadError {
