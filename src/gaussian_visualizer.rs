@@ -138,6 +138,9 @@ impl VisualizerSystem for GaussianSplatVisualizer {
             let mut shared_state = shared.lock().unwrap();
             shared_state.stats.visible_splats = 0;
             shared_state.stats.drawn_splats = 0;
+            shared_state.stats.tile_intersections = 0;
+            shared_state.stats.intersection_capacity = 0;
+            shared_state.stats.intersection_capacity_saturated = false;
             shared_state.stats.cache_hits = 0;
             shared_state.stats.cache_misses = 0;
             shared_state.stats.timings = FrameTimingStats::default();
@@ -151,6 +154,9 @@ impl VisualizerSystem for GaussianSplatVisualizer {
         let use_gpu_projection = draw_data.uses_compute_projection(ctx.render_ctx());
         let mut visible_splats = 0usize;
         let mut drawn_splats = 0usize;
+        let mut tile_intersections = 0usize;
+        let mut intersection_capacity = 0usize;
+        let mut intersection_capacity_saturated = false;
         let mut cache_hits = 0usize;
         let mut cache_misses = 0usize;
         let mut timings = FrameTimingStats::default();
@@ -266,6 +272,9 @@ impl VisualizerSystem for GaussianSplatVisualizer {
                 cache_entry.farthest_depth,
             );
             timings.upload_ms += submission.upload_ms;
+            tile_intersections += submission.tile_intersections;
+            intersection_capacity += submission.intersection_capacity;
+            intersection_capacity_saturated |= submission.intersection_capacity_saturated;
             if let Some(extra) = submission.extra_draw_data {
                 extra_draw_data.push(extra);
             }
@@ -279,6 +288,9 @@ impl VisualizerSystem for GaussianSplatVisualizer {
             let mut shared_state = shared.lock().unwrap();
             shared_state.stats.visible_splats = visible_splats;
             shared_state.stats.drawn_splats = drawn_splats;
+            shared_state.stats.tile_intersections = tile_intersections;
+            shared_state.stats.intersection_capacity = intersection_capacity;
+            shared_state.stats.intersection_capacity_saturated = intersection_capacity_saturated;
             shared_state.stats.cache_hits = cache_hits;
             shared_state.stats.cache_misses = cache_misses;
             timings.cpu_total_ms = frame_start.elapsed().as_secs_f32() * 1000.0;

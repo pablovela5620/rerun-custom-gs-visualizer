@@ -19,6 +19,8 @@ struct ProjectedTileSplat {
 @group(0) @binding(4) var<storage, read_write> tile_id_from_isect: array<u32>;
 @group(0) @binding(5) var<storage, read_write> compact_gid_from_isect: array<u32>;
 @group(0) @binding(6) var<uniform> map_uniforms: MapUniformBuffer;
+@group(0) @binding(7) var<storage, read> intersection_count_words: array<u32>;
+@group(0) @binding(8) var<storage, read_write> num_intersections: array<u32>;
 
 const PROJECT_WORKGROUP_SIZE: u32 = 128u;
 const TILE_WIDTH: u32 = 16u;
@@ -138,4 +140,13 @@ fn map_main(
             written += 1u;
         }
     }
+}
+
+@compute
+@workgroup_size(1, 1, 1)
+fn clamp_count_main() {
+    // `intersection_count_words[1]` is the total number of tile intersections accumulated by the
+    // scan stage. Clamp it to the buffers we actually allocated so later sort/raster passes never
+    // consume unwritten entries on dense scenes.
+    num_intersections[0] = min(intersection_count_words[1], map_uniforms.intersection_capacity);
 }

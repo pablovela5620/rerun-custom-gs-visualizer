@@ -69,8 +69,11 @@ fn main(
     let tile_loc = vec2u(tile_pixel.x / TILE_WIDTH, tile_pixel.y / TILE_WIDTH);
     let tile_id = tile_loc.x + tile_loc.y * uniforms.tile_bounds.x;
 
-    range_uniform = vec2u(tile_offsets[tile_id * 2u], tile_offsets[tile_id * 2u + 1u]);
-    let range = workgroupUniformLoad(&range_uniform);
+    if local_index == 0u {
+        range_uniform = vec2u(tile_offsets[tile_id * 2u], tile_offsets[tile_id * 2u + 1u]);
+    }
+    workgroupBarrier();
+    let range = range_uniform;
     let pixel_coord = vec2f(tile_pixel) + 0.5f;
     var transmittance = 1.0f;
     var color_out = vec3f(0.0);

@@ -123,6 +123,9 @@ struct BenchmarkRun {
     cpu_total_ms_sum: f64,
     visible_splats_sum: u64,
     drawn_splats_sum: u64,
+    tile_intersections_sum: u64,
+    intersection_capacity_sum: u64,
+    saturation_samples: u64,
     finished: bool,
 }
 
@@ -137,6 +140,9 @@ struct BenchmarkReport {
     average_cpu_total_ms: f32,
     average_visible_splats: f32,
     average_drawn_splats: f32,
+    average_tile_intersections: f32,
+    average_intersection_capacity: f32,
+    saturation_sample_ratio: f32,
     observed_fps: f32,
     cpu_submit_fps_estimate: f32,
 }
@@ -161,6 +167,9 @@ impl BenchmarkRun {
             cpu_total_ms_sum: 0.0,
             visible_splats_sum: 0,
             drawn_splats_sum: 0,
+            tile_intersections_sum: 0,
+            intersection_capacity_sum: 0,
+            saturation_samples: 0,
             finished: false,
         }
     }
@@ -182,6 +191,16 @@ impl BenchmarkRun {
         } else {
             self.drawn_splats_sum as f32 / self.samples as f32
         };
+        let average_tile_intersections = if self.samples == 0 {
+            0.0
+        } else {
+            self.tile_intersections_sum as f32 / self.samples as f32
+        };
+        let average_intersection_capacity = if self.samples == 0 {
+            0.0
+        } else {
+            self.intersection_capacity_sum as f32 / self.samples as f32
+        };
         BenchmarkReport {
             renderer_path: renderer.renderer_path.label().to_owned(),
             capability_tier: renderer.capability_tier.clone(),
@@ -192,6 +211,13 @@ impl BenchmarkRun {
             average_cpu_total_ms,
             average_visible_splats,
             average_drawn_splats,
+            average_tile_intersections,
+            average_intersection_capacity,
+            saturation_sample_ratio: if self.samples == 0 {
+                0.0
+            } else {
+                self.saturation_samples as f32 / self.samples as f32
+            },
             observed_fps: self.samples as f32 / sample_duration_seconds,
             cpu_submit_fps_estimate: if average_cpu_total_ms > 0.0 {
                 1000.0 / average_cpu_total_ms
@@ -301,6 +327,9 @@ impl GsplatApp {
             benchmark.cpu_total_ms_sum += f64::from(stats.timings.cpu_total_ms);
             benchmark.visible_splats_sum += stats.visible_splats as u64;
             benchmark.drawn_splats_sum += stats.drawn_splats as u64;
+            benchmark.tile_intersections_sum += stats.tile_intersections as u64;
+            benchmark.intersection_capacity_sum += stats.intersection_capacity as u64;
+            benchmark.saturation_samples += u64::from(stats.intersection_capacity_saturated);
         }
 
         if elapsed_seconds < benchmark.total_seconds {
@@ -560,6 +589,21 @@ impl GsplatApp {
                 ui.label(format!("Loaded splats: {}", stats.total_splats));
                 ui.label(format!("Visible splats: {}", stats.visible_splats));
                 ui.label(format!("Drawn splats: {}", stats.drawn_splats));
+                if renderer_diagnostics.renderer_path == RendererPath::ComputeProjection {
+                    ui.label(format!(
+                        "Tile intersections: {}",
+                        stats.tile_intersections
+                    ));
+                    ui.label(format!(
+                        "Intersection capacity: {}{}",
+                        stats.intersection_capacity,
+                        if stats.intersection_capacity_saturated {
+                            " (saturated)"
+                        } else {
+                            ""
+                        }
+                    ));
+                }
                 ui.label(format!(
                     "Batch cache hits/misses: {}/{}",
                     stats.cache_hits, stats.cache_misses
@@ -1057,6 +1101,9 @@ mod tests {
         benchmark.cpu_total_ms_sum = 600.0;
         benchmark.visible_splats_sum = 90_000;
         benchmark.drawn_splats_sum = 60_000;
+        benchmark.tile_intersections_sum = 450_000;
+        benchmark.intersection_capacity_sum = 600_000;
+        benchmark.saturation_samples = 30;
 
         let report = benchmark.report(&RendererDiagnostics {
             renderer_path: RendererPath::ComputeProjection,
@@ -1071,6 +1118,9 @@ mod tests {
         assert!((report.average_cpu_total_ms - 2.0).abs() < 1e-6);
         assert!((report.average_visible_splats - 300.0).abs() < 1e-6);
         assert!((report.average_drawn_splats - 200.0).abs() < 1e-6);
+        assert!((report.average_tile_intersections - 1_500.0).abs() < 1e-6);
+        assert!((report.average_intersection_capacity - 2_000.0).abs() < 1e-6);
+        assert!((report.saturation_sample_ratio - 0.1).abs() < 1e-6);
         assert!((report.observed_fps - 60.0).abs() < 1e-6);
         assert!((report.cpu_submit_fps_estimate - 500.0).abs() < 1e-6);
     }

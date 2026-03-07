@@ -52,6 +52,12 @@ cmd = "cargo run --release --bin gsplat-rerun -- --ply .artifacts/hf_assets/spla
 [tasks.bench-reference]
 cmd = "cargo run --release --bin gsplat-rerun -- --ply examples/brush_chair_30000steps.ply --camera-preset camera_presets/chair_example.json --benchmark-seconds 6 --benchmark-warmup-seconds 1 --benchmark-json .artifacts/bench/chair_reference.json --wgpu-backend {% if pixi.is_osx %}metal{% else %}vulkan{% endif %}"
 
+[tasks.bench-reference-compute]
+cmd = "cargo run --release --bin gsplat-rerun -- --ply examples/brush_chair_30000steps.ply --camera-preset camera_presets/chair_example.json --benchmark-seconds 6 --benchmark-warmup-seconds 1 --benchmark-json .artifacts/bench/chair_reference_compute.json --renderer-path compute --wgpu-backend {% if pixi.is_osx %}metal{% else %}vulkan{% endif %}"
+
+[tasks.bench-reference-cpu]
+cmd = "cargo run --release --bin gsplat-rerun -- --ply examples/brush_chair_30000steps.ply --camera-preset camera_presets/chair_example.json --benchmark-seconds 6 --benchmark-warmup-seconds 1 --benchmark-json .artifacts/bench/chair_reference_cpu.json --renderer-path cpu --wgpu-backend {% if pixi.is_osx %}metal{% else %}vulkan{% endif %}"
+
 [tasks.brush-build]
 cmd = "cargo build --manifest-path third_party/brush/Cargo.toml --locked --release -p brush-app --bin brush"
 
@@ -88,6 +94,10 @@ cmd = "scripts/compare-chair-offscreen.sh"
 [tasks.check-example-chair]
 cmd = "scripts/check-example-chair.sh"
 
+[tasks.check-example-bedroom-compute]
+depends-on = ["download-bedroom-example"]
+cmd = "scripts/check-example-bedroom-compute.sh"
+
 [tasks.validate-reference]
 depends-on = ["check-example-chair", "bench-reference", "compare-chair-offscreen", "compare-chair"]
 cmd = "python scripts/validate-reference.py"
@@ -95,6 +105,9 @@ cmd = "python scripts/validate-reference.py"
 [tasks.validate-reference-strong]
 depends-on = ["check-example-chair", "bench-reference", "compare-chair-offscreen", "compare-chair", "compare-chair-orbit"]
 cmd = "python scripts/validate-reference.py --orbit-json .artifacts/render_compare_orbit/metrics.json"
+
+[tasks.validate-all]
+depends-on = ["validate-reference-strong", "check-example-bedroom-compute"]
 
 [tasks.test]
 cmd = "cargo test"

@@ -4,6 +4,12 @@ struct SortUniformBuffer {
     pad: vec2u,
 };
 
+struct ScanUniformBuffer {
+    total_selected: u32,
+    block_count: u32,
+    pad: vec2u,
+};
+
 @group(0) @binding(0) var<uniform> sort_uniforms: SortUniformBuffer;
 @group(0) @binding(6) var<storage, read> sort_total_keys: array<u32>;
 
@@ -117,6 +123,11 @@ fn sort_reduce_main(
 var<workgroup> scan_sums: array<u32, WG>;
 var<workgroup> scan_lds: array<array<u32, WG>, ELEMENTS_PER_THREAD>;
 
+@group(0) @binding(8) var<storage, read> compose_local_offsets: array<u32>;
+@group(0) @binding(9) var<storage, read> compose_block_offsets: array<u32>;
+@group(0) @binding(10) var<storage, read_write> compose_out: array<u32>;
+@group(0) @binding(11) var<uniform> compose_uniforms: ScanUniformBuffer;
+
 @compute
 @workgroup_size(WG, 1, 1)
 fn sort_scan_main(@builtin(local_invocation_id) local_id: vec3<u32>) {
@@ -166,6 +177,24 @@ fn sort_scan_main(@builtin(local_invocation_id) local_id: vec3<u32>) {
             scan_reduced[data_index] = scan_lds[row][col];
         }
     }
+}
+
+@compute
+@workgroup_size(WG, 1, 1)
+fn sort_scan_compose_main(
+    @builtin(local_invocation_id) local_id: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(num_workgroups) num_workgroups: vec3<u32>,
+) {
+    let total = compose_uniforms.total_selected;
+    let absolute_index = get_workgroup_id(wid, num_workgroups) * WG + local_id.x;
+    if absolute_index >= total {
+        return;
+    }
+
+    let block_index = absolute_index / (WG * 2u);
+    compose_out[absolute_index] =
+        compose_local_offsets[absolute_index] + compose_block_offsets[block_index];
 }
 
 @group(0) @binding(1) var<storage, read> scan_add_reduced: array<u32>;

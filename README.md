@@ -66,6 +66,7 @@ Core tasks:
 ```bash
 pixi run example-chair
 pixi run example-bedroom
+pixi run validate-all
 pixi run validate-reference-strong
 pixi run view-ply -- /absolute/path/to/scene.ply
 pixi run view-ply-brush -- /absolute/path/to/scene.ply
@@ -83,13 +84,17 @@ pixi run bench-ply -- /absolute/path/to/scene.ply
 pixi run example-splat
 pixi run download-bedroom-example
 pixi run bench-reference
+pixi run bench-reference-compute
+pixi run bench-reference-cpu
 pixi run compare-chair
 pixi run compare-chair-orbit
 pixi run compare-chair-offscreen
 pixi run check-example-chair
+pixi run check-example-bedroom-compute
 pixi run example-splat-brush
 pixi run example-chair-brush
 pixi run example-chair-brush-fps
+pixi run validate-all
 pixi run validate-reference
 pixi run validate-reference-strong
 ```
@@ -158,6 +163,14 @@ pixi run bench-reference
 That task forces Vulkan, disables vsync for the benchmark window, hides the custom control panel so
 it measures the renderer rather than the UI chrome, and writes a JSON report under
 `.artifacts/bench/chair_reference.json`, and is the default benchmark target going forward.
+
+The repo uses two reference scenes:
+
+- `chair`: the canonical performance and fidelity reference
+- `bedroom`: the dense-scene compute stress test
+
+Current measured chair gain on this Linux/RTX 5090 machine is about `4.4x` for the compute tile
+path versus the CPU fallback (`79.6 FPS` vs `18.0 FPS`).
 
 Open the same chair reference directly in Brush:
 
@@ -247,6 +260,12 @@ That adds these orbit thresholds on top of the normal validation:
 - `compare-chair-orbit` offscreen family: `max MAE <= 1.0`
 - `compare-chair-orbit` live family: `mean MAE <= 2.5`
 - `compare-chair-orbit` live family: `max MAE <= 3.0`
+
+Run the full stable validation set, including the dense-scene bedroom compute smoke test:
+
+```bash
+pixi run validate-all
+```
 
 `compare-chair` and `compare-chair-orbit` remain noisier than the offscreen oracle because they
 still include live presentation and swapchain effects, but they now use direct per-view screenshots,

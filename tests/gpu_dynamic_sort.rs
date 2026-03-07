@@ -11,6 +11,14 @@ struct SortUniformBuffer {
     pad: [u32; 2],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ScanUniformBuffer {
+    total_selected: u32,
+    block_count: u32,
+    pad: [u32; 2],
+}
+
 async fn request_test_device() -> Option<(wgpu::Device, wgpu::Queue)> {
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
     let adapter = instance
@@ -91,6 +99,29 @@ async fn gaussian_dynamic_sort_handles_multiple_workgroups() {
     assert_eq!(sorted_values, expected_values);
 }
 
+#[tokio::test]
+async fn gaussian_dynamic_sort_handles_large_reduce_scan_workloads() {
+    let Some((device, queue)) = request_test_device().await else {
+        eprintln!("Skipping gpu dynamic sort test: no compatible adapter/device");
+        return;
+    };
+
+    let len = 1_100_000usize;
+    let keys: Vec<u32> = (0..len)
+        .map(|i| (((i as u32).wrapping_mul(48271)) ^ ((i as u32) >> 3)) & 0x7ff)
+        .collect();
+    let values: Vec<u32> = (0..len as u32).collect();
+    let (sorted_keys, sorted_values) = run_dynamic_sort(&device, &queue, &keys, &values);
+
+    let mut expected: Vec<(u32, u32)> = keys.into_iter().zip(values).collect();
+    expected.sort_by_key(|(key, value)| (*key, *value));
+    let expected_keys: Vec<u32> = expected.iter().map(|(key, _)| *key).collect();
+    let expected_values: Vec<u32> = expected.iter().map(|(_, value)| *value).collect();
+
+    assert_eq!(sorted_keys, expected_keys);
+    assert_eq!(sorted_values, expected_values);
+}
+
 fn run_dynamic_sort(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -103,6 +134,10 @@ fn run_dynamic_sort(
         source: wgpu::ShaderSource::Wgsl(
             include_str!("../shader/gaussian_dynamic_sort.wgsl").into(),
         ),
+    });
+    let project_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("gaussian_dynamic_sort_scan_test_shader"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("../shader/gaussian_project.wgsl").into()),
     });
 
     let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -131,6 +166,7 @@ fn run_dynamic_sort(
     });
     let num_wgs = (keys.len() as u32).div_ceil(256).max(1);
     let num_reduce_wgs = 16 * num_wgs.div_ceil(256).max(1);
+    let num_reduce_blocks = compaction_block_count(num_reduce_wgs as usize) as u32;
     let counts = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("sort_counts"),
         size: (16 * num_wgs as usize * std::mem::size_of::<u32>()) as u64,
@@ -140,6 +176,24 @@ fn run_dynamic_sort(
     let reduced = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("sort_reduced"),
         size: (num_reduce_wgs as usize * std::mem::size_of::<u32>()) as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let reduced_offsets = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("sort_reduced_offsets"),
+        size: (num_reduce_wgs as usize * std::mem::size_of::<u32>()) as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let reduced_block_offsets = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("sort_reduced_block_offsets"),
+        size: (next_block_capacity(num_reduce_wgs as usize) * std::mem::size_of::<u32>()) as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let reduced_totals = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("sort_reduced_totals"),
+        size: (4 * std::mem::size_of::<u32>()) as u64,
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
@@ -163,7 +217,25 @@ fn run_dynamic_sort(
     });
     let scan_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("sort_scan_bgl"),
-        entries: &[uniform_entry(0), storage_rw_entry(1), storage_ro_entry(6)],
+        entries: &[
+            storage_ro_entry(16),
+            storage_rw_entry(17),
+            storage_rw_entry(18),
+            uniform_entry(19),
+        ],
+    });
+    let scan_block_sums_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("sort_scan_block_sums_bgl"),
+        entries: &[storage_rw_entry(24), storage_rw_entry(25), uniform_entry(26)],
+    });
+    let scan_compose_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("sort_scan_compose_bgl"),
+        entries: &[
+            storage_ro_entry(8),
+            storage_ro_entry(9),
+            storage_rw_entry(10),
+            uniform_entry(11),
+        ],
     });
     let scan_add_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("sort_scan_add_bgl"),
@@ -203,10 +275,24 @@ fn run_dynamic_sort(
     );
     let scan_pipeline = create_compute_pipeline(
         device,
-        &shader,
-        "sort_scan_main",
+        &project_shader,
+        "scan_blocks_main",
         &[&scan_bgl],
         "sort_scan_layout",
+    );
+    let scan_block_sums_pipeline = create_compute_pipeline(
+        device,
+        &project_shader,
+        "scan_block_sums_main",
+        &[&scan_block_sums_bgl],
+        "sort_scan_block_sums_layout",
+    );
+    let scan_compose_pipeline = create_compute_pipeline(
+        device,
+        &shader,
+        "sort_scan_compose_main",
+        &[&scan_compose_bgl],
+        "sort_scan_compose_layout",
     );
     let scan_add_pipeline = create_compute_pipeline(
         device,
@@ -240,25 +326,6 @@ fn run_dynamic_sort(
             uniform_binding(0, &uniform_buffer),
             storage_binding(1, &counts),
             storage_binding(2, &reduced),
-            storage_binding(6, &total_keys),
-        ],
-    });
-    let scan_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("sort_scan_bg"),
-        layout: &scan_bgl,
-        entries: &[
-            uniform_binding(0, &uniform_buffer),
-            storage_binding(1, &reduced),
-            storage_binding(6, &total_keys),
-        ],
-    });
-    let scan_add_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("sort_scan_add_bg"),
-        layout: &scan_add_bgl,
-        entries: &[
-            uniform_binding(0, &uniform_buffer),
-            storage_binding(1, &reduced),
-            storage_binding(2, &counts),
             storage_binding(6, &total_keys),
         ],
     });
@@ -336,6 +403,54 @@ fn run_dynamic_sort(
             } else {
                 (&count_bg_alt, &scatter_bg_alt, num_wgs, num_reduce_wgs)
             };
+        let scan_uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("sort_scan_uniform"),
+            contents: bytemuck::bytes_of(&ScanUniformBuffer {
+                total_selected: num_reduce_wgs,
+                block_count: num_reduce_blocks,
+                pad: [0, 0],
+            }),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let scan_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sort_scan_bg"),
+            layout: &scan_bgl,
+            entries: &[
+                storage_binding(16, &reduced),
+                storage_binding(17, &reduced_offsets),
+                storage_binding(18, &reduced_block_offsets),
+                uniform_binding(19, &scan_uniform_buffer),
+            ],
+        });
+        let scan_block_sums_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sort_scan_block_sums_bg"),
+            layout: &scan_block_sums_bgl,
+            entries: &[
+                storage_binding(24, &reduced_block_offsets),
+                storage_binding(25, &reduced_totals),
+                uniform_binding(26, &scan_uniform_buffer),
+            ],
+        });
+        let scan_compose_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sort_scan_compose_bg"),
+            layout: &scan_compose_bgl,
+            entries: &[
+                storage_binding(8, &reduced_offsets),
+                storage_binding(9, &reduced_block_offsets),
+                storage_binding(10, &reduced),
+                uniform_binding(11, &scan_uniform_buffer),
+            ],
+        });
+        let scan_add_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sort_scan_add_bg"),
+            layout: &scan_add_bgl,
+            entries: &[
+                uniform_binding(0, &uniform_buffer),
+                storage_binding(1, &reduced),
+                storage_binding(2, &counts),
+                storage_binding(6, &total_keys),
+            ],
+        });
 
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -352,7 +467,15 @@ fn run_dynamic_sort(
 
             pass.set_pipeline(&scan_pipeline);
             pass.set_bind_group(0, &scan_bg, &[]);
+            pass.dispatch_workgroups(num_reduce_blocks, 1, 1);
+
+            pass.set_pipeline(&scan_block_sums_pipeline);
+            pass.set_bind_group(0, &scan_block_sums_bg, &[]);
             pass.dispatch_workgroups(1, 1, 1);
+
+            pass.set_pipeline(&scan_compose_pipeline);
+            pass.set_bind_group(0, &scan_compose_bg, &[]);
+            pass.dispatch_workgroups(num_reduce_wgs.div_ceil(256).max(1), 1, 1);
 
             pass.set_pipeline(&scan_add_pipeline);
             pass.set_bind_group(0, &scan_add_bg, &[]);
@@ -491,4 +614,12 @@ fn readback_buffer(
     });
     encoder.copy_buffer_to_buffer(src, 0, &dst, 0, size as u64);
     dst
+}
+
+fn compaction_block_count(required: usize) -> usize {
+    required.max(1).div_ceil(512)
+}
+
+fn next_block_capacity(required: usize) -> usize {
+    compaction_block_count(required).next_power_of_two().max(1)
 }

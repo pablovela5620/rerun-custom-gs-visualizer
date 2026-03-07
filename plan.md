@@ -1538,5 +1538,94 @@ The most important conclusion from the latest runs is that the architecture is n
       `.artifacts/hf_assets/splat-bedroom.ply`
   - `pixi run example-bedroom`
     - depends on that download task and then launches the viewer on the downloaded PLY
+    - currently pins `--renderer-path cpu`
+  - Reason:
+    - the current live tile-raster compute path regresses badly on this dense indoor example
+    - `view-ply` on the stable CPU path remains usable, while the compute path produces blocky
+      16x16-tile corruption
+    - the new intersection-count clamp and raster workgroup fix were real bugs, but they were not
+      sufficient to make this scene reliable in compute mode
   - The download task now uses a visible `task-stamps/` output marker because Pixi output globs
     were unreliable against hidden directories like `.artifacts/`.
+
+- Measured the actual compute-path win against the current CPU fallback on the same chair scene:
+  - `cargo run --release --bin gsplat-rerun -- --ply examples/brush_chair_30000steps.ply --camera-preset camera_presets/chair_example.json --benchmark-seconds 6 --benchmark-warmup-seconds 1 --renderer-path compute --wgpu-backend vulkan`
+    - `observed_fps=88.20`
+    - `avg_cpu_ms=9.16`
+  - `cargo run --release --bin gsplat-rerun -- --ply examples/brush_chair_30000steps.ply --camera-preset camera_presets/chair_example.json --benchmark-seconds 6 --benchmark-warmup-seconds 1 --renderer-path cpu --wgpu-backend vulkan`
+    - `observed_fps=18.80`
+    - `avg_cpu_ms=51.23`
+  - Current gain from the GPU compute/tile path on the chair reference:
+    - `+69.4 FPS`
+    - `4.69x` observed FPS
+    - `5.59x` better CPU submit time
+  - Added Pixi shortcuts:
+    - `pixi run bench-reference-compute`
+    - `pixi run bench-reference-cpu`
+
+- Bedroom compute-regression recovery plan:
+  - Facts:
+    - `example-bedroom` is correct on the CPU path.
+    - forcing compute on the same downloaded `splat-bedroom.ply` still produces blocky 16x16-tile corruption.
+    - the intersection-count clamp and raster workgroup barrier fixes were both real bugs, but they were not sufficient.
+  - Most likely remaining root cause:
+    - the live tile path still relies on fixed-capacity intersection buffers, while Brush rasterizes from the exact intersection count.
+    - dense indoor scenes stress this much harder than the chair reference.
+  - Plan:
+    1. Add bedroom-specific debug counters to the renderer/UI/benchmark output:
+       - exact GPU-reported intersection count
+       - allocated intersection capacity
+       - a boolean `intersection_capacity_saturated`
+    2. Add a dedicated bedroom compute smoke gate:
+       - force compute on `.artifacts/hf_assets/splat-bedroom.ply`
+       - capture the viewport screenshot
+       - compare it against the bedroom CPU screenshot with a loose MAE threshold
+       - fail fast if it collapses into tile corruption again
+    3. Port Brush’s exact-sized intersection allocation model in a Rerun-safe way:
+       - no mapped buffer during active queue submission
+       - use a persistent staging/readback path or a one-frame-late growth path
+       - grow the intersection/sort buffers to the exact required size (rounded up), then reuse
+    4. Re-run the full gates after every step:
+       - `pixi run bench-reference-compute`
+       - `pixi run bench-reference-cpu`
+       - `pixi run compare-chair`
+       - `pixi run compare-chair-offscreen`
+       - bedroom CPU/compute smoke capture
+    5. Only switch `example-bedroom` back to compute/auto after the compute smoke gate is clean.
+
+- Bedroom compute regression resolved:
+  - Root causes:
+    - the previous one-frame intersection-count fix was necessary, but not sufficient
+    - the real dense-scene corruption came from the GPU radix-sort reduction scan only handling
+      up to `256` reduced bins correctly
+    - chair stayed under that threshold, bedroom exceeded it, so tile ordering was silently
+      corrupted on bedroom-sized workloads
+  - Kept fixes:
+    1. exact one-frame-late GPU readback for tile-intersection totals
+    2. automatic growth of intersection buffers when the exact count exceeds capacity
+    3. hierarchical scan for the radix-sort reduced histogram path
+    4. large GPU sort regression test that exercises the `>256 reduced bins` regime
+  - Current state:
+    - `pixi run check-example-bedroom-compute`: passes
+      - latest measured `full_mae=3.826`, `full_psnr=29.169`
+    - `pixi run example-bedroom`: now runs through the normal auto renderer path again
+    - `pixi run bench-reference-compute`: `79.6 FPS`
+    - `pixi run bench-reference-cpu`: `18.0 FPS`
+    - current chair compute gain over CPU fallback:
+      - `+61.6 FPS`
+      - `4.42x` observed FPS
+      - `5.11x` better CPU submit time
+    - `pixi run validate-reference-strong`: passes
+      - offscreen oracle: `MAE=0.490`, `PSNR=38.272 dB`
+      - live single-frame: `MAE=2.340`
+      - live orbit: `mean MAE=1.873`, `max MAE=2.518`
+  - Notes:
+    - `compare-chair-orbit` and `validate-reference-strong` both write to the same orbit artifact
+      directory; they should not be launched in parallel from the shell
+    - the bedroom fix is now covered by a dedicated smoke gate, while the chair reference remains
+      the canonical FPS and fidelity gate
+    - stable validation entrypoint:
+      - `pixi run validate-all`
+      - this runs:
+        - `validate-reference-strong` for the chair benchmark/fidelity stack
+        - `check-example-bedroom-compute` for the dense-scene compute smoke test

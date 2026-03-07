@@ -22,7 +22,9 @@ const PROJECT_WORKGROUP_SIZE: u32 = 128;
 const COMPACTION_WORKGROUP_SIZE: u32 = 256;
 const COMPACTION_BLOCK_SIZE: u32 = COMPACTION_WORKGROUP_SIZE * 2;
 const COMPUTE_PROJECT_STORAGE_BINDINGS: u32 = 10;
-const INTERSECTION_CAPACITY_MULTIPLIER: usize = 16;
+// Dense indoor scenes hit many more tiles per splat than the chair reference. A larger multiplier
+// keeps the live tile path from saturating its staging buffers too early.
+const INTERSECTION_CAPACITY_MULTIPLIER: usize = 32;
 const SORT_WORKGROUP_SIZE: u32 = 256;
 const SORT_ELEMENTS_PER_THREAD: u32 = 1;
 const SORT_BLOCK_SIZE: u32 = SORT_WORKGROUP_SIZE * SORT_ELEMENTS_PER_THREAD;
@@ -30,6 +32,7 @@ const SORT_BIN_COUNT: u32 = 16;
 const TILE_WIDTH: u32 = 16;
 const TILE_OFFSET_WORKGROUP_SIZE: u32 = 256;
 const TILE_OFFSET_CHECKS_PER_ITER: u32 = 8;
+const INTERSECTION_READBACK_SLOT_COUNT: usize = 2;
 
 mod gpu_data {
     use super::*;
@@ -258,10 +261,10 @@ mod tests {
 
     #[test]
     fn intersection_capacity_scales_with_instance_capacity() {
-        assert_eq!(super::intersection_capacity_for_instances(0), 16);
-        assert_eq!(super::intersection_capacity_for_instances(1), 16);
-        assert_eq!(super::intersection_capacity_for_instances(32), 512);
-        assert_eq!(super::intersection_capacity_for_instances(513), 16_384);
+        assert_eq!(super::intersection_capacity_for_instances(0), 32);
+        assert_eq!(super::intersection_capacity_for_instances(1), 32);
+        assert_eq!(super::intersection_capacity_for_instances(32), 1_024);
+        assert_eq!(super::intersection_capacity_for_instances(513), 32_768);
     }
 }
 
@@ -286,12 +289,15 @@ struct ComputePipelines {
     scan_block_sums_pipeline: wgpu::ComputePipeline,
     map_intersections_bind_group_layout: Arc<wgpu::BindGroupLayout>,
     map_intersections_pipeline: wgpu::ComputePipeline,
+    clamp_intersection_count_pipeline: wgpu::ComputePipeline,
     dynamic_sort_count_bind_group_layout: Arc<wgpu::BindGroupLayout>,
     dynamic_sort_count_pipeline: wgpu::ComputePipeline,
     dynamic_sort_reduce_bind_group_layout: Arc<wgpu::BindGroupLayout>,
     dynamic_sort_reduce_pipeline: wgpu::ComputePipeline,
     dynamic_sort_scan_bind_group_layout: Arc<wgpu::BindGroupLayout>,
     dynamic_sort_scan_pipeline: wgpu::ComputePipeline,
+    dynamic_sort_scan_compose_bind_group_layout: Arc<wgpu::BindGroupLayout>,
+    dynamic_sort_scan_compose_pipeline: wgpu::ComputePipeline,
     dynamic_sort_scan_add_bind_group_layout: Arc<wgpu::BindGroupLayout>,
     dynamic_sort_scan_add_pipeline: wgpu::ComputePipeline,
     dynamic_sort_scatter_bind_group_layout: Arc<wgpu::BindGroupLayout>,
@@ -310,12 +316,18 @@ pub struct GaussianDrawData {
 pub struct BatchSubmission {
     pub upload_ms: f32,
     pub extra_draw_data: Option<re_renderer::QueueableDrawData>,
+    pub tile_intersections: usize,
+    pub intersection_capacity: usize,
+    pub intersection_capacity_saturated: bool,
 }
 
 struct PreparedBatch {
     batch: Option<GaussianBatch>,
     upload_ms: f32,
     extra_draw_data: Option<re_renderer::QueueableDrawData>,
+    tile_intersections: usize,
+    intersection_capacity: usize,
+    intersection_capacity_saturated: bool,
 }
 
 #[derive(Clone)]
@@ -381,6 +393,7 @@ struct CachedComputeResources {
     tile_hit_offsets_buffer: Arc<wgpu::Buffer>,
     tile_hit_block_offsets_buffer: Arc<wgpu::Buffer>,
     tile_intersection_count_buffer: Arc<wgpu::Buffer>,
+    intersection_count_readback_slots: Vec<IntersectionCountReadbackSlot>,
     num_intersections_buffer: Arc<wgpu::Buffer>,
     tile_id_from_isect_buffer: Arc<wgpu::Buffer>,
     compact_gid_from_isect_buffer: Arc<wgpu::Buffer>,
@@ -388,6 +401,9 @@ struct CachedComputeResources {
     sorted_indices_alt_buffer: Arc<wgpu::Buffer>,
     sort_counts_buffer: Arc<wgpu::Buffer>,
     sort_reduced_buffer: Arc<wgpu::Buffer>,
+    sort_scan_offsets_buffer: Arc<wgpu::Buffer>,
+    sort_scan_block_offsets_buffer: Arc<wgpu::Buffer>,
+    sort_scan_totals_buffer: Arc<wgpu::Buffer>,
     tile_offsets_buffer: Arc<wgpu::Buffer>,
     raster_uniform_buffer: Arc<wgpu::Buffer>,
     raster_texture: Arc<wgpu::Texture>,
@@ -397,9 +413,25 @@ struct CachedComputeResources {
     block_capacity: usize,
     intersection_capacity: usize,
     tile_offset_capacity: usize,
+    latest_intersection_count: usize,
+    intersection_capacity_saturated: bool,
     sort_workgroup_count: u32,
     sort_reduce_workgroup_count: u32,
+    sort_scan_block_capacity: usize,
     cpu_indices: Vec<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IntersectionCountReadbackState {
+    Idle,
+    CopySubmitted,
+    Mapping,
+}
+
+struct IntersectionCountReadbackSlot {
+    buffer: Arc<wgpu::Buffer>,
+    result: Arc<Mutex<Option<bool>>>,
+    state: IntersectionCountReadbackState,
 }
 
 impl DrawData for GaussianDrawData {
@@ -466,6 +498,9 @@ impl GaussianDrawData {
             return BatchSubmission {
                 upload_ms: 0.0,
                 extra_draw_data: None,
+                tile_intersections: 0,
+                intersection_capacity: 0,
+                intersection_capacity_saturated: false,
             };
         }
 
@@ -482,6 +517,9 @@ impl GaussianDrawData {
             batch,
             upload_ms,
             extra_draw_data,
+            tile_intersections,
+            intersection_capacity,
+            intersection_capacity_saturated,
         } = submission;
         if let Some(batch) = batch {
             self.batches.push(batch);
@@ -489,6 +527,9 @@ impl GaussianDrawData {
         BatchSubmission {
             upload_ms,
             extra_draw_data,
+            tile_intersections,
+            intersection_capacity,
+            intersection_capacity_saturated,
         }
     }
 }
@@ -564,6 +605,7 @@ impl GaussianRenderer {
             .compute
             .as_mut()
             .expect("compute resources should exist when compute pipelines are enabled");
+        self.process_intersection_count_readbacks(ctx, label, compute, &resources.instance_buffer);
         self.ensure_tile_raster_resources(
             ctx,
             label,
@@ -689,17 +731,30 @@ impl GaussianRenderer {
             compute_pass.set_pipeline(&pipelines.map_intersections_pipeline);
             compute_pass.set_bind_group(0, compute.map_intersections_bind_group.as_ref(), &[]);
             compute_pass.dispatch_workgroups(project_x, project_y, 1);
+
+            // Dense scenes can overflow the fixed-capacity intersection buffers. The map pass only
+            // materializes the prefix that fits, so clamp the reported total before downstream
+            // sort/raster stages consume it.
+            compute_pass.set_pipeline(&pipelines.clamp_intersection_count_pipeline);
+            compute_pass.set_bind_group(0, compute.map_intersections_bind_group.as_ref(), &[]);
+            compute_pass.dispatch_workgroups(1, 1, 1);
         }
 
+        if let Some(slot) = compute
+            .intersection_count_readback_slots
+            .iter_mut()
+            .find(|slot| slot.state == IntersectionCountReadbackState::Idle)
         {
+            *slot.result.lock().unwrap() = None;
             let mut encoder = ctx.active_frame.before_view_builder_encoder.lock();
             encoder.get().copy_buffer_to_buffer(
                 &compute.tile_intersection_count_buffer,
-                std::mem::size_of::<u32>() as u64,
-                &compute.num_intersections_buffer,
                 0,
-                std::mem::size_of::<u32>() as u64,
+                &slot.buffer,
+                0,
+                std::mem::size_of::<gpu_data::DrawIndirectArgs>() as u64,
             );
+            slot.state = IntersectionCountReadbackState::CopySubmitted;
         }
 
         let tile_count_bits =
@@ -760,12 +815,48 @@ impl GaussianRenderer {
                 &sort_uniform_buffer,
                 &compute.num_intersections_buffer,
             );
-            let scan_bind_group = self.create_dynamic_sort_scan_bind_group(
+            let reduced_total = compute.sort_reduce_workgroup_count.max(1);
+            let reduced_block_count = compaction_block_count(reduced_total as usize) as u32;
+            let sort_scan_uniform_buffer =
+                Arc::new(ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(&format!("{label}::sort_scan_uniform_pass_{pass_index}")),
+                    size: std::mem::size_of::<gpu_data::ScanUniformBuffer>() as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+            let sort_scan_uniform = gpu_data::ScanUniformBuffer {
+                total_selected: reduced_total,
+                block_count: reduced_block_count,
+                _pad: [0; 2],
+            };
+            ctx.queue.write_buffer(
+                &sort_scan_uniform_buffer,
+                0,
+                bytemuck::bytes_of(&sort_scan_uniform),
+            );
+            let scan_blocks_bind_group = self.create_scan_bind_group(
                 ctx,
                 label,
                 &compute.sort_reduced_buffer,
-                &sort_uniform_buffer,
-                &compute.num_intersections_buffer,
+                &compute.sort_scan_offsets_buffer,
+                &compute.sort_scan_block_offsets_buffer,
+                &sort_scan_uniform_buffer,
+            );
+            let scan_block_sums_bind_group = self.create_scan_block_sums_bind_group(
+                ctx,
+                label,
+                &compute.sort_scan_block_offsets_buffer,
+                &compute.sort_scan_totals_buffer,
+                &sort_scan_uniform_buffer,
+            );
+            let scan_compose_bind_group = self.create_dynamic_sort_scan_compose_bind_group(
+                ctx,
+                label,
+                &compute.sort_scan_offsets_buffer,
+                &compute.sort_scan_block_offsets_buffer,
+                &compute.sort_reduced_buffer,
+                &sort_scan_uniform_buffer,
+                suffix,
             );
             let scan_add_bind_group = self.create_dynamic_sort_scan_add_bind_group(
                 ctx,
@@ -787,6 +878,9 @@ impl GaussianRenderer {
                 &compute.num_intersections_buffer,
                 suffix,
             );
+            let (sort_scan_blocks_x, sort_scan_blocks_y) = dispatch_grid_1d(reduced_block_count, 1);
+            let (sort_scan_compose_x, sort_scan_compose_y) =
+                dispatch_grid_1d(reduced_total, SORT_WORKGROUP_SIZE);
 
             let mut encoder = ctx.active_frame.before_view_builder_encoder.lock();
             let mut compute_pass = encoder
@@ -803,9 +897,17 @@ impl GaussianRenderer {
             compute_pass.set_bind_group(0, &reduce_bind_group, &[]);
             compute_pass.dispatch_workgroups(sort_reduce_x, sort_reduce_y, 1);
 
-            compute_pass.set_pipeline(&pipelines.dynamic_sort_scan_pipeline);
-            compute_pass.set_bind_group(0, &scan_bind_group, &[]);
+            compute_pass.set_pipeline(&pipelines.scan_blocks_pipeline);
+            compute_pass.set_bind_group(0, &scan_blocks_bind_group, &[]);
+            compute_pass.dispatch_workgroups(sort_scan_blocks_x, sort_scan_blocks_y, 1);
+
+            compute_pass.set_pipeline(&pipelines.scan_block_sums_pipeline);
+            compute_pass.set_bind_group(0, &scan_block_sums_bind_group, &[]);
             compute_pass.dispatch_workgroups(1, 1, 1);
+
+            compute_pass.set_pipeline(&pipelines.dynamic_sort_scan_compose_pipeline);
+            compute_pass.set_bind_group(0, &scan_compose_bind_group, &[]);
+            compute_pass.dispatch_workgroups(sort_scan_compose_x, sort_scan_compose_y, 1);
 
             compute_pass.set_pipeline(&pipelines.dynamic_sort_scan_add_pipeline);
             compute_pass.set_bind_group(0, &scan_add_bind_group, &[]);
@@ -880,6 +982,9 @@ impl GaussianRenderer {
             }),
             upload_ms: upload_start.elapsed().as_secs_f32() * 1000.0,
             extra_draw_data: None,
+            tile_intersections: compute.latest_intersection_count,
+            intersection_capacity: compute.intersection_capacity,
+            intersection_capacity_saturated: compute.intersection_capacity_saturated,
         }
     }
 
@@ -972,6 +1077,9 @@ impl GaussianRenderer {
             }),
             upload_ms: upload_start.elapsed().as_secs_f32() * 1000.0,
             extra_draw_data: None,
+            tile_intersections: 0,
+            intersection_capacity: 0,
+            intersection_capacity_saturated: false,
         }
     }
 
@@ -1203,6 +1311,25 @@ impl GaussianRenderer {
             sort_reduce_workgroup_count * std::mem::size_of::<u32>(),
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         ));
+        let sort_scan_offsets_buffer = Arc::new(create_sized_buffer(
+            &ctx.device,
+            &format!("{label}::sort_scan_offsets"),
+            sort_reduce_workgroup_count * std::mem::size_of::<u32>(),
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        ));
+        let sort_scan_block_capacity = next_block_capacity(sort_reduce_workgroup_count);
+        let sort_scan_block_offsets_buffer = Arc::new(create_sized_buffer(
+            &ctx.device,
+            &format!("{label}::sort_scan_block_offsets"),
+            sort_scan_block_capacity * std::mem::size_of::<u32>(),
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        ));
+        let sort_scan_totals_buffer = Arc::new(create_sized_buffer(
+            &ctx.device,
+            &format!("{label}::sort_scan_totals"),
+            std::mem::size_of::<gpu_data::DrawIndirectArgs>(),
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        ));
         let tile_offset_capacity = 1;
         let tile_offsets_buffer = Arc::new(create_sized_buffer(
             &ctx.device,
@@ -1264,6 +1391,8 @@ impl GaussianRenderer {
             &tile_hit_block_offsets_buffer,
             &tile_id_from_isect_buffer,
             &compact_gid_from_isect_buffer,
+            &tile_intersection_count_buffer,
+            &num_intersections_buffer,
             &map_uniform_buffer,
         ));
         let dynamic_sort_count_bind_group_primary =
@@ -1390,6 +1519,10 @@ impl GaussianRenderer {
             tile_hit_offsets_buffer,
             tile_hit_block_offsets_buffer,
             tile_intersection_count_buffer,
+            intersection_count_readback_slots: create_intersection_count_readback_slots(
+                &ctx.device,
+                label,
+            ),
             num_intersections_buffer,
             tile_id_from_isect_buffer,
             compact_gid_from_isect_buffer,
@@ -1397,6 +1530,9 @@ impl GaussianRenderer {
             sorted_indices_alt_buffer,
             sort_counts_buffer,
             sort_reduced_buffer,
+            sort_scan_offsets_buffer,
+            sort_scan_block_offsets_buffer,
+            sort_scan_totals_buffer,
             tile_offsets_buffer,
             raster_uniform_buffer,
             raster_texture,
@@ -1406,8 +1542,11 @@ impl GaussianRenderer {
             block_capacity,
             intersection_capacity,
             tile_offset_capacity,
+            latest_intersection_count: 0,
+            intersection_capacity_saturated: false,
             sort_workgroup_count: sort_workgroup_count as u32,
             sort_reduce_workgroup_count: sort_reduce_workgroup_count as u32,
+            sort_scan_block_capacity,
             cpu_indices: Vec::with_capacity(index_capacity),
         }
     }
@@ -1497,6 +1636,8 @@ impl GaussianRenderer {
         tile_hit_block_offsets_buffer: &Arc<wgpu::Buffer>,
         tile_id_from_isect_buffer: &Arc<wgpu::Buffer>,
         compact_gid_from_isect_buffer: &Arc<wgpu::Buffer>,
+        tile_intersection_count_buffer: &Arc<wgpu::Buffer>,
+        num_intersections_buffer: &Arc<wgpu::Buffer>,
         map_uniform_buffer: &Arc<wgpu::Buffer>,
     ) -> wgpu::BindGroup {
         ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1514,6 +1655,8 @@ impl GaussianRenderer {
                 storage_buffer_entry(3, tile_hit_block_offsets_buffer),
                 storage_buffer_entry(4, tile_id_from_isect_buffer),
                 storage_buffer_entry(5, compact_gid_from_isect_buffer),
+                storage_buffer_entry(7, tile_intersection_count_buffer),
+                storage_buffer_entry(8, num_intersections_buffer),
                 wgpu::BindGroupEntry {
                     binding: 6,
                     resource: map_uniform_buffer.as_entire_binding(),
@@ -1605,6 +1748,37 @@ impl GaussianRenderer {
                 },
                 storage_buffer_entry(1, reduced_buffer),
                 storage_buffer_entry(6, total_keys_buffer),
+            ],
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_dynamic_sort_scan_compose_bind_group(
+        &self,
+        ctx: &re_renderer::RenderContext,
+        label: &str,
+        offsets_buffer: &Arc<wgpu::Buffer>,
+        block_offsets_buffer: &Arc<wgpu::Buffer>,
+        out_buffer: &Arc<wgpu::Buffer>,
+        scan_uniform_buffer: &Arc<wgpu::Buffer>,
+        suffix: &str,
+    ) -> wgpu::BindGroup {
+        ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(&format!("{label}::{suffix}")),
+            layout: self
+                .compute_pipelines
+                .as_ref()
+                .expect("compute pipelines should exist")
+                .dynamic_sort_scan_compose_bind_group_layout
+                .as_ref(),
+            entries: &[
+                storage_buffer_entry(8, offsets_buffer),
+                storage_buffer_entry(9, block_offsets_buffer),
+                storage_buffer_entry(10, out_buffer),
+                wgpu::BindGroupEntry {
+                    binding: 11,
+                    resource: scan_uniform_buffer.as_entire_binding(),
+                },
             ],
         })
     }
@@ -1836,6 +2010,8 @@ impl GaussianRenderer {
             &compute.tile_hit_block_offsets_buffer,
             &compute.tile_id_from_isect_buffer,
             &compute.compact_gid_from_isect_buffer,
+            &compute.tile_intersection_count_buffer,
+            &compute.num_intersections_buffer,
             &compute.map_uniform_buffer,
         ));
         compute.dynamic_sort_count_bind_group_primary =
@@ -1931,6 +2107,146 @@ impl GaussianRenderer {
             &compute.raster_texture_view,
             &compute.raster_uniform_buffer,
         ));
+    }
+
+    fn ensure_intersection_capacity(
+        &self,
+        ctx: &re_renderer::RenderContext,
+        label: &str,
+        compute: &mut CachedComputeResources,
+        required_capacity: usize,
+    ) -> bool {
+        if required_capacity <= compute.intersection_capacity {
+            return false;
+        }
+
+        compute.intersection_capacity = required_capacity;
+        compute.tile_id_from_isect_buffer = Arc::new(create_sized_buffer(
+            &ctx.device,
+            &format!("{label}::tile_id_from_isect"),
+            compute.intersection_capacity * std::mem::size_of::<u32>(),
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+        ));
+        compute.compact_gid_from_isect_buffer = Arc::new(create_sized_buffer(
+            &ctx.device,
+            &format!("{label}::compact_gid_from_isect"),
+            compute.intersection_capacity * std::mem::size_of::<u32>(),
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+        ));
+        compute.sort_keys_buffer = Arc::new(create_sized_buffer(
+            &ctx.device,
+            &format!("{label}::sort_keys"),
+            compute.intersection_capacity * std::mem::size_of::<u32>(),
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+        ));
+        compute.sorted_indices_alt_buffer = Arc::new(create_sized_buffer(
+            &ctx.device,
+            &format!("{label}::sorted_indices_alt"),
+            compute.intersection_capacity * std::mem::size_of::<u32>(),
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+        ));
+        let sort_workgroup_count = compute
+            .intersection_capacity
+            .div_ceil(SORT_BLOCK_SIZE as usize)
+            .max(1);
+        compute.sort_workgroup_count = sort_workgroup_count as u32;
+        let sort_reduce_workgroup_count = (sort_workgroup_count.div_ceil(SORT_BLOCK_SIZE as usize)
+            * SORT_BIN_COUNT as usize)
+            .max(1);
+        compute.sort_reduce_workgroup_count = sort_reduce_workgroup_count as u32;
+        compute.sort_counts_buffer = Arc::new(create_sized_buffer(
+            &ctx.device,
+            &format!("{label}::sort_counts"),
+            sort_workgroup_count * SORT_BIN_COUNT as usize * std::mem::size_of::<u32>(),
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        ));
+        compute.sort_reduced_buffer = Arc::new(create_sized_buffer(
+            &ctx.device,
+            &format!("{label}::sort_reduced"),
+            sort_reduce_workgroup_count * std::mem::size_of::<u32>(),
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        ));
+        compute.sort_scan_offsets_buffer = Arc::new(create_sized_buffer(
+            &ctx.device,
+            &format!("{label}::sort_scan_offsets"),
+            sort_reduce_workgroup_count * std::mem::size_of::<u32>(),
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        ));
+        compute.sort_scan_block_capacity = next_block_capacity(sort_reduce_workgroup_count);
+        compute.sort_scan_block_offsets_buffer = Arc::new(create_sized_buffer(
+            &ctx.device,
+            &format!("{label}::sort_scan_block_offsets"),
+            compute.sort_scan_block_capacity * std::mem::size_of::<u32>(),
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        ));
+        true
+    }
+
+    fn process_intersection_count_readbacks(
+        &self,
+        ctx: &re_renderer::RenderContext,
+        label: &str,
+        compute: &mut CachedComputeResources,
+        output_instance_buffer: &Arc<wgpu::Buffer>,
+    ) {
+        let _ = ctx.device.poll(wgpu::PollType::Poll);
+
+        let mut required_capacity = None;
+        for slot in &mut compute.intersection_count_readback_slots {
+            match slot.state {
+                IntersectionCountReadbackState::Idle => {}
+                IntersectionCountReadbackState::CopySubmitted => {
+                    let slice = slot.buffer.slice(..);
+                    let result = slot.result.clone();
+                    slice.map_async(wgpu::MapMode::Read, move |map_result| {
+                        *result.lock().unwrap() = Some(map_result.is_ok());
+                    });
+                    slot.state = IntersectionCountReadbackState::Mapping;
+                }
+                IntersectionCountReadbackState::Mapping => {
+                    let ready = slot.result.lock().unwrap().take();
+                    let Some(mapped_ok) = ready else {
+                        continue;
+                    };
+
+                    if mapped_ok {
+                        let bytes = slot.buffer.slice(..).get_mapped_range();
+                        let words = bytemuck::cast_slice::<u8, u32>(&bytes);
+                        let total_intersections = words.get(1).copied().unwrap_or(0) as usize;
+                        drop(bytes);
+                        slot.buffer.unmap();
+
+                        compute.latest_intersection_count = total_intersections;
+                        compute.intersection_capacity_saturated =
+                            total_intersections > compute.intersection_capacity;
+
+                        if total_intersections > compute.intersection_capacity {
+                            required_capacity = Some(
+                                required_capacity.map_or(total_intersections, |current: usize| {
+                                    current.max(total_intersections)
+                                }),
+                            );
+                        }
+                    }
+
+                    slot.state = IntersectionCountReadbackState::Idle;
+                }
+            }
+        }
+
+        if required_capacity.is_some_and(|required| {
+            self.ensure_intersection_capacity(ctx, label, compute, required)
+        }) {
+            self.refresh_compute_bind_groups(ctx, label, compute, output_instance_buffer);
+        }
     }
 
     fn ensure_tile_raster_resources(
@@ -2040,63 +2356,7 @@ impl GaussianRenderer {
             }
             let required_intersection_capacity =
                 intersection_capacity_for_instances(resources.instance_capacity);
-            if required_intersection_capacity > compute.intersection_capacity {
-                compute.intersection_capacity = required_intersection_capacity;
-                compute.tile_id_from_isect_buffer = Arc::new(create_sized_buffer(
-                    &ctx.device,
-                    &format!("{label}::tile_id_from_isect"),
-                    compute.intersection_capacity * std::mem::size_of::<u32>(),
-                    wgpu::BufferUsages::STORAGE
-                        | wgpu::BufferUsages::COPY_DST
-                        | wgpu::BufferUsages::COPY_SRC,
-                ));
-                compute.compact_gid_from_isect_buffer = Arc::new(create_sized_buffer(
-                    &ctx.device,
-                    &format!("{label}::compact_gid_from_isect"),
-                    compute.intersection_capacity * std::mem::size_of::<u32>(),
-                    wgpu::BufferUsages::STORAGE
-                        | wgpu::BufferUsages::COPY_DST
-                        | wgpu::BufferUsages::COPY_SRC,
-                ));
-                compute.sort_keys_buffer = Arc::new(create_sized_buffer(
-                    &ctx.device,
-                    &format!("{label}::sort_keys"),
-                    compute.intersection_capacity * std::mem::size_of::<u32>(),
-                    wgpu::BufferUsages::STORAGE
-                        | wgpu::BufferUsages::COPY_DST
-                        | wgpu::BufferUsages::COPY_SRC,
-                ));
-                compute.sorted_indices_alt_buffer = Arc::new(create_sized_buffer(
-                    &ctx.device,
-                    &format!("{label}::sorted_indices_alt"),
-                    compute.intersection_capacity * std::mem::size_of::<u32>(),
-                    wgpu::BufferUsages::STORAGE
-                        | wgpu::BufferUsages::COPY_DST
-                        | wgpu::BufferUsages::COPY_SRC,
-                ));
-                let sort_workgroup_count = compute
-                    .intersection_capacity
-                    .div_ceil(SORT_BLOCK_SIZE as usize)
-                    .max(1);
-                compute.sort_workgroup_count = sort_workgroup_count as u32;
-                let sort_reduce_workgroup_count = (sort_workgroup_count
-                    .div_ceil(SORT_BLOCK_SIZE as usize)
-                    * SORT_BIN_COUNT as usize)
-                    .max(1);
-                compute.sort_reduce_workgroup_count = sort_reduce_workgroup_count as u32;
-                compute.sort_counts_buffer = Arc::new(create_sized_buffer(
-                    &ctx.device,
-                    &format!("{label}::sort_counts"),
-                    sort_workgroup_count * SORT_BIN_COUNT as usize * std::mem::size_of::<u32>(),
-                    wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                ));
-                compute.sort_reduced_buffer = Arc::new(create_sized_buffer(
-                    &ctx.device,
-                    &format!("{label}::sort_reduced"),
-                    sort_reduce_workgroup_count * std::mem::size_of::<u32>(),
-                    wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                ));
-            }
+            self.ensure_intersection_capacity(ctx, label, compute, required_intersection_capacity);
             self.refresh_compute_bind_groups(ctx, label, compute, &resources.instance_buffer);
         }
     }
@@ -2381,6 +2641,8 @@ impl Renderer for GaussianRenderer {
                                 6,
                                 std::mem::size_of::<gpu_data::MapUniformBuffer>(),
                             ),
+                            storage_layout_entry(7, true),
+                            storage_layout_entry(8, false),
                         ],
                     }),
             );
@@ -2425,6 +2687,23 @@ impl Renderer for GaussianRenderer {
                             ),
                             storage_layout_entry(1, false),
                             storage_layout_entry(6, true),
+                        ],
+                    }),
+            );
+            let dynamic_sort_scan_compose_bind_group_layout = Arc::new(
+                ctx.device
+                    .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                        label: Some(
+                            "GaussianRenderer::dynamic_sort_scan_compose_bind_group_layout",
+                        ),
+                        entries: &[
+                            storage_layout_entry(8, true),
+                            storage_layout_entry(9, true),
+                            storage_layout_entry(10, false),
+                            uniform_layout_entry(
+                                11,
+                                std::mem::size_of::<gpu_data::ScanUniformBuffer>(),
+                            ),
                         ],
                     }),
             );
@@ -2523,6 +2802,13 @@ impl Renderer for GaussianRenderer {
                 "map_main",
                 &[map_intersections_bind_group_layout.as_ref()],
             );
+            let clamp_intersection_count_pipeline = create_compute_pipeline(
+                &ctx.device,
+                "GaussianRenderer::clamp_intersection_count_compute",
+                &map_shader,
+                "clamp_count_main",
+                &[map_intersections_bind_group_layout.as_ref()],
+            );
             let dynamic_sort_count_pipeline = create_compute_pipeline(
                 &ctx.device,
                 "GaussianRenderer::dynamic_sort_count_compute",
@@ -2543,6 +2829,13 @@ impl Renderer for GaussianRenderer {
                 &dynamic_sort_shader,
                 "sort_scan_main",
                 &[dynamic_sort_scan_bind_group_layout.as_ref()],
+            );
+            let dynamic_sort_scan_compose_pipeline = create_compute_pipeline(
+                &ctx.device,
+                "GaussianRenderer::dynamic_sort_scan_compose_compute",
+                &dynamic_sort_shader,
+                "sort_scan_compose_main",
+                &[dynamic_sort_scan_compose_bind_group_layout.as_ref()],
             );
             let dynamic_sort_scan_add_pipeline = create_compute_pipeline(
                 &ctx.device,
@@ -2582,12 +2875,15 @@ impl Renderer for GaussianRenderer {
                 scan_block_sums_pipeline,
                 map_intersections_bind_group_layout,
                 map_intersections_pipeline,
+                clamp_intersection_count_pipeline,
                 dynamic_sort_count_bind_group_layout,
                 dynamic_sort_count_pipeline,
                 dynamic_sort_reduce_bind_group_layout,
                 dynamic_sort_reduce_pipeline,
                 dynamic_sort_scan_bind_group_layout,
                 dynamic_sort_scan_pipeline,
+                dynamic_sort_scan_compose_bind_group_layout,
+                dynamic_sort_scan_compose_pipeline,
                 dynamic_sort_scan_add_bind_group_layout,
                 dynamic_sort_scan_add_pipeline,
                 dynamic_sort_scatter_bind_group_layout,
@@ -2740,6 +3036,24 @@ fn create_raster_texture(
     }));
     let view = Arc::new(texture.create_view(&wgpu::TextureViewDescriptor::default()));
     (texture, view)
+}
+
+fn create_intersection_count_readback_slots(
+    device: &wgpu::Device,
+    label: &str,
+) -> Vec<IntersectionCountReadbackSlot> {
+    (0..INTERSECTION_READBACK_SLOT_COUNT)
+        .map(|slot_index| IntersectionCountReadbackSlot {
+            buffer: Arc::new(create_sized_buffer(
+                device,
+                &format!("{label}::tile_intersection_count_readback_{slot_index}"),
+                std::mem::size_of::<gpu_data::DrawIndirectArgs>(),
+                wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            )),
+            result: Arc::new(Mutex::new(None)),
+            state: IntersectionCountReadbackState::Idle,
+        })
+        .collect()
 }
 
 fn storage_layout_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
