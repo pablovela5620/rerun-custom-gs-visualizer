@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
-import argparse
 import json
 import math
 import subprocess
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
+import tyro
 
 
 DEFAULT_CAPTURE_SIZE = (1920, 1080)
@@ -22,6 +23,17 @@ DEFAULT_NOTES = [
     "The interior crop removes thin window chrome so metrics focus more on the 3D viewport.",
     "The next-quality milestone is a direct offscreen render harness for both Brush and Rerun.",
 ]
+
+
+@dataclass
+class Config:
+    input_dir: Path = Path(".artifacts/render_compare")
+    pair: list[str] = field(default_factory=list)
+    crop: str = ",".join(str(value) for value in DEFAULT_INTERIOR_CROP)
+    output_json: Path | None = None
+    expected_size: str = f"{DEFAULT_CAPTURE_SIZE[0]}x{DEFAULT_CAPTURE_SIZE[1]}"
+    note: list[str] = field(default_factory=list)
+    linearize_image: list[str] = field(default_factory=list)
 
 
 def load_rgb_image(path: Path) -> np.ndarray:
@@ -97,11 +109,9 @@ def parse_crop(raw: str) -> tuple[int, int, int, int]:
     try:
         left, top, right, bottom = (int(value) for value in raw.split(","))
     except ValueError as exc:
-        raise argparse.ArgumentTypeError(
-            f"invalid crop {raw!r}; expected left,top,right,bottom"
-        ) from exc
+        raise ValueError(f"invalid crop {raw!r}; expected left,top,right,bottom") from exc
     if min(left, top, right, bottom) < 0:
-        raise argparse.ArgumentTypeError("crop values must be non-negative")
+        raise ValueError("crop values must be non-negative")
     return left, top, right, bottom
 
 
@@ -110,11 +120,9 @@ def parse_pair(raw: str) -> tuple[str, str, str]:
         name, files = raw.split("=", 1)
         lhs_name, rhs_name = files.split(",", 1)
     except ValueError as exc:
-        raise argparse.ArgumentTypeError(
-            f"invalid pair {raw!r}; expected name=lhs.png,rhs.png"
-        ) from exc
+        raise ValueError(f"invalid pair {raw!r}; expected name=lhs.png,rhs.png") from exc
     if not name:
-        raise argparse.ArgumentTypeError("pair name must not be empty")
+        raise ValueError("pair name must not be empty")
     return name, lhs_name, rhs_name
 
 
@@ -177,55 +185,11 @@ def compare_pair(
     }
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument(
-        "--input-dir",
-        type=Path,
-        default=Path(".artifacts/render_compare"),
-        help="Directory containing PNG outputs to compare",
-    )
-    parser.add_argument(
-        "--pair",
-        action="append",
-        type=parse_pair,
-        default=None,
-        help="Comparison pair in the form name=lhs.png,rhs.png",
-    )
-    parser.add_argument(
-        "--crop",
-        type=parse_crop,
-        default=DEFAULT_INTERIOR_CROP,
-        help="Crop used for the secondary metric in left,top,right,bottom pixels",
-    )
-    parser.add_argument(
-        "--output-json",
-        type=Path,
-        default=None,
-        help="Optional explicit metrics output path",
-    )
-    parser.add_argument(
-        "--expected-size",
-        default=f"{DEFAULT_CAPTURE_SIZE[0]}x{DEFAULT_CAPTURE_SIZE[1]}",
-        help="Expected image size metadata in WIDTHxHEIGHT form",
-    )
-    parser.add_argument(
-        "--note",
-        action="append",
-        default=[],
-        help="Extra note to include in the output JSON",
-    )
-    parser.add_argument(
-        "--linearize-image",
-        action="append",
-        default=[],
-        help="Image filename to linearize from sRGB before comparison",
-    )
-    args = parser.parse_args()
-
-    input_dir = args.input_dir
-    pairs = args.pair or DEFAULT_PAIRS
-    linearize = set(args.linearize_image)
+def main(config: Config) -> None:
+    input_dir = config.input_dir
+    pairs = [parse_pair(raw) for raw in config.pair] or DEFAULT_PAIRS
+    crop = parse_crop(config.crop)
+    linearize = set(config.linearize_image)
     images: dict[str, np.ndarray] = {}
     for _, lhs_name, rhs_name in pairs:
         for image_name in (lhs_name, rhs_name):
@@ -240,7 +204,7 @@ def main() -> None:
         raise SystemExit(f"mismatched image sizes: {shapes}")
 
     expected_width, expected_height = (
-        int(value) for value in args.expected_size.lower().split("x", 1)
+        int(value) for value in config.expected_size.lower().split("x", 1)
     )
     height, width, _ = next(iter(images.values())).shape
     summary = {
@@ -250,16 +214,16 @@ def main() -> None:
             "height": expected_height,
         },
         "crop_px": {
-            "left": args.crop[0],
-            "top": args.crop[1],
-            "right": args.crop[2],
-            "bottom": args.crop[3],
+            "left": crop[0],
+            "top": crop[1],
+            "right": crop[2],
+            "bottom": crop[3],
         },
         "pairs": {
-            name: compare_pair(name, images[lhs_name], images[rhs_name], input_dir, args.crop)
+            name: compare_pair(name, images[lhs_name], images[rhs_name], input_dir, crop)
             for name, lhs_name, rhs_name in pairs
         },
-        "notes": (args.note or DEFAULT_NOTES)
+        "notes": (config.note or DEFAULT_NOTES)
         + (
             [f"These images were linearized from sRGB before comparison: {sorted(linearize)}"]
             if linearize
@@ -267,7 +231,7 @@ def main() -> None:
         ),
     }
 
-    metrics_path = args.output_json or (input_dir / "metrics.json")
+    metrics_path = config.output_json or (input_dir / "metrics.json")
     metrics_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
 
     print(f"Wrote {metrics_path}")
@@ -280,4 +244,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    main(tyro.cli(Config))

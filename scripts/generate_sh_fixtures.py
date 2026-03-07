@@ -1,12 +1,19 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
-import argparse
 import json
 import math
+from dataclasses import dataclass
 from pathlib import Path
 
+import tyro
+
 SH_C0 = 0.2820947917738781
+
+
+@dataclass
+class Config:
+    output_dir: Path
 
 
 def rgb_to_sh(rgb: tuple[float, float, float]) -> list[float]:
@@ -98,12 +105,8 @@ def write_ply(path: Path, properties: list[str], row: list[str]) -> None:
     path.write_text(f"{header}\n{' '.join(row)}\n", encoding="utf-8")
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--output-dir", type=Path, required=True)
-    args = parser.parse_args()
-
-    output_dir = args.output_dir
+def main(config: Config) -> None:
+    output_dir = config.output_dir
     output_dir.mkdir(parents=True, exist_ok=True)
 
     write_camera(output_dir / "camera_center.json", (0.0, 0.0, 2.0), (0.0, 0.0, 0.0))
@@ -170,4 +173,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    main(tyro.cli(Config))

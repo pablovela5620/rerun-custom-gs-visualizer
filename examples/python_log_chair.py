@@ -7,11 +7,12 @@ custom Rust viewer can render the resulting recording without any Rust-side PLY 
 
 from __future__ import annotations
 
-import argparse
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 import rerun as rr
+import tyro
 from plyfile import PlyData
 
 SH_C0 = 0.2820948
@@ -20,6 +21,14 @@ APP_ID = "gsplat-rerun"
 PYTHON_RECORDING_ID = "python-chair"
 SPLAT_ENTITY_PATH = "world/splats/main"
 WORLD_ROOT = "world"
+
+
+@dataclass
+class Config:
+    """Log the chair PLY into a Rerun `.rrd` using the Python SDK."""
+
+    ply: Path = Path("examples/brush_chair_30000steps.ply")
+    output: Path = Path(".artifacts/python_rrd/chair_python.rrd")
 
 
 def sigmoid(x: np.ndarray) -> np.ndarray:
@@ -168,28 +177,11 @@ def log_gaussian_recording(output_path: Path, ply_path: Path) -> None:
     rr.log(SPLAT_ENTITY_PATH, batches, static=True)
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(
-        description="Log the chair PLY into a Rerun .rrd using the Python SDK."
-    )
-    parser.add_argument(
-        "--ply",
-        type=Path,
-        default=Path("examples/brush_chair_30000steps.ply"),
-        help="Input Gaussian PLY.",
-    )
-    parser.add_argument(
-        "--output",
-        type=Path,
-        default=Path(".artifacts/python_rrd/chair_python.rrd"),
-        help="Output Rerun recording file.",
-    )
-    args = parser.parse_args()
-
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    log_gaussian_recording(args.output, args.ply)
-    print(f"Wrote {args.output}")
+def main(config: Config) -> None:
+    config.output.parent.mkdir(parents=True, exist_ok=True)
+    log_gaussian_recording(config.output, config.ply)
+    print(f"Wrote {config.output}")
 
 
 if __name__ == "__main__":
-    main()
+    main(tyro.cli(Config))

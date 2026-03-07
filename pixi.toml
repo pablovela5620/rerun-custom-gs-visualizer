@@ -24,17 +24,18 @@ cmd = "cargo run --bin gsplat-rerun --"
 cmd = "cargo run --release --bin gsplat-rerun -- --wgpu-backend {% if pixi.is_osx %}metal{% else %}vulkan{% endif %}"
 
 [tasks.view-ply]
-cmd = "scripts/view-ply.sh"
+args = ["ply", { arg = "extra_args", default = "" }]
+cmd = "cargo run --release --bin gsplat-rerun -- --ply \"{{ ply }}\" {% if extra_args %}{{ extra_args }} {% endif %}--wgpu-backend {% if pixi.is_osx %}metal{% else %}vulkan{% endif %}"
 
 [tasks.bench-ply]
-cmd = "scripts/bench-ply.sh"
+args = ["ply", { arg = "extra_args", default = "" }]
+cmd = "cargo run --release --bin gsplat-rerun -- --ply \"{{ ply }}\" --benchmark-seconds 6 --benchmark-warmup-seconds 1 --benchmark-json .artifacts/bench/custom.json {% if extra_args %}{{ extra_args }} {% endif %}--wgpu-backend {% if pixi.is_osx %}metal{% else %}vulkan{% endif %}"
 
 [tasks.download-chair-reference]
 cmd = "hf download pablovela5620/splat-dataset viewer_references/brush_chair_30000steps.ply --repo-type dataset --revision main --local-dir .artifacts/hf_assets/viewer_references"
 
 [tasks.download-bedroom-example]
-cmd = "bash -lc 'if [ ! -f .artifacts/hf_assets/splat-bedroom.ply ]; then hf download pablovela5620/supersplat-example splat-bedroom.ply --repo-type dataset --revision main --local-dir .artifacts/hf_assets; fi; mkdir -p task-stamps; touch task-stamps/download-bedroom-example.stamp'"
-outputs = ["task-stamps/download-bedroom-example.stamp"]
+cmd = "hf download pablovela5620/supersplat-example splat-bedroom.ply --repo-type dataset --revision main --local-dir .artifacts/hf_assets"
 
 [tasks.example-splat]
 cmd = "cargo run --release --bin gsplat-rerun -- --ply examples/brush_mask_example_50steps.ply --camera-preset camera_presets/mask_example.json --wgpu-backend {% if pixi.is_osx %}metal{% else %}vulkan{% endif %}"
@@ -75,7 +76,8 @@ cmd = "cargo run --manifest-path third_party/brush/Cargo.toml --locked --release
 cmd = "cargo run --manifest-path third_party/brush/Cargo.toml --locked --release -p brush-app --bin brush -- --with-viewer --camera-preset camera_presets/mask_example.json examples/brush_mask_example_50steps.ply"
 
 [tasks.view-ply-brush]
-cmd = "scripts/view-ply-brush.sh"
+args = ["ply", { arg = "extra_args", default = "" }]
+cmd = "cargo run --manifest-path third_party/brush/Cargo.toml --locked --release -p brush-app --bin brush -- --with-viewer {% if extra_args %}{{ extra_args }} {% endif %}\"{{ ply }}\""
 
 [tasks.example-chair-brush]
 cmd = "cargo run --manifest-path third_party/brush/Cargo.toml --locked --release -p brush-app --bin brush -- --with-viewer --camera-preset camera_presets/chair_example.json examples/brush_chair_30000steps.ply"
@@ -84,10 +86,10 @@ cmd = "cargo run --manifest-path third_party/brush/Cargo.toml --locked --release
 cmd = "cargo run --manifest-path third_party/brush/Cargo.toml --locked --release -p brush-app --bin brush -- --with-viewer --show-fps-overlay --camera-preset camera_presets/chair_example.json examples/brush_chair_30000steps.ply"
 
 [tasks.compare-chair]
-cmd = "scripts/compare-chair.sh"
+cmd = "python scripts/run_compare_chair.py"
 
 [tasks.compare-chair-orbit]
-cmd = "scripts/compare-chair-orbit.sh"
+cmd = "python scripts/run_compare_chair_orbit.py"
 
 [tasks.render-offscreen]
 cmd = "cargo run --release --bin offscreen_render --"
@@ -96,20 +98,20 @@ cmd = "cargo run --release --bin offscreen_render --"
 cmd = "cargo run --manifest-path third_party/brush/Cargo.toml --locked --release -p brush-app --bin brush-offscreen --"
 
 [tasks.compare-chair-offscreen]
-cmd = "scripts/compare-chair-offscreen.sh"
+cmd = "python scripts/run_compare_chair_offscreen.py"
 
 [tasks.compare-sh-fixtures]
-cmd = "scripts/compare-sh-fixtures.sh"
+cmd = "python scripts/run_compare_sh_fixtures.py"
 
 [tasks.check-example-chair]
-cmd = "scripts/check-example-chair.sh"
+cmd = "python scripts/run_check_example_chair.py"
 
 [tasks.check-example-chair-python]
-cmd = "scripts/check-example-chair-python.sh"
+cmd = "python scripts/run_check_example_chair_python.py"
 
 [tasks.check-example-bedroom-compute]
 depends-on = ["download-bedroom-example"]
-cmd = "scripts/check-example-bedroom-compute.sh"
+cmd = "python scripts/run_check_example_bedroom_compute.py"
 
 [tasks.validate-reference]
 depends-on = ["check-example-chair", "bench-reference", "compare-chair-offscreen", "compare-chair", "compare-sh-fixtures"]
@@ -137,6 +139,7 @@ rust = "1.93.*"
 
 [pypi-dependencies]
 rerun-sdk = "==0.30.0"
+tyro = ">=0.9,<0.10"
 
 [target.linux-64.dependencies]
 libxkbcommon = "*"

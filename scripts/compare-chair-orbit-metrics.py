@@ -1,17 +1,25 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
-import argparse
 import json
 import math
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+import tyro
 
 
 DEFAULT_OFFSCREEN_CROP = (16, 48, 16, 16)
 DEFAULT_LIVE_CROP = (0, 0, 0, 0)
+
+
+@dataclass
+class Config:
+    input_dir: Path
+    manifest: Path
+    output_json: Path | None = None
 
 
 def load_rgb_image(path: Path) -> np.ndarray:
@@ -164,14 +172,8 @@ def compare_family(
     }
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--input-dir", type=Path, required=True)
-    parser.add_argument("--manifest", type=Path, required=True)
-    parser.add_argument("--output-json", type=Path, default=None)
-    args = parser.parse_args()
-
-    manifest = json.loads(args.manifest.read_text(encoding="utf-8"))["presets"]
+def main(config: Config) -> None:
+    manifest = json.loads(config.manifest.read_text(encoding="utf-8"))["presets"]
     results = {
         "crop_px": {
             "live": {
@@ -189,7 +191,7 @@ def main() -> None:
         },
         "families": {
             "live_rerun_compute_view_vs_brush_offscreen": compare_family(
-                args.input_dir,
+                config.input_dir,
                 manifest,
                 "live_rerun_compute_view",
                 "live_brush_offscreen",
@@ -198,7 +200,7 @@ def main() -> None:
                 linearize_lhs=True,
             ),
             "offscreen_rerun_vs_brush_offscreen": compare_family(
-                args.input_dir,
+                config.input_dir,
                 manifest,
                 "offscreen_rerun",
                 "offscreen_brush",
@@ -212,7 +214,7 @@ def main() -> None:
         ],
     }
 
-    output_json = args.output_json or (args.input_dir / "metrics.json")
+    output_json = config.output_json or (config.input_dir / "metrics.json")
     output_json.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
 
     print(f"Wrote {output_json}")
@@ -227,4 +229,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    main(tyro.cli(Config))
