@@ -17,7 +17,7 @@ output_dir=".artifacts/render_compare"
 mkdir -p "$output_dir"
 
 cargo build --release
-cargo build --manifest-path third_party/brush/Cargo.toml --locked --release -p brush-app --bin brush
+cargo build --manifest-path third_party/brush/Cargo.toml --locked --release -p brush-app --bin brush-offscreen
 
 capture() {
   local name="$1"
@@ -38,14 +38,44 @@ capture() {
 
 capture \
   "chair_rerun_cpu" \
-  "target/release/gsplat-rerun ${rerun_args[*]} --renderer-path cpu"
+  "target/release/gsplat-rerun ${rerun_args[*]} --renderer-path cpu --hide-controls --capture-view-rect-json $output_dir/chair_rerun_cpu_view.json"
 
 capture \
   "chair_rerun_compute" \
-  "target/release/gsplat-rerun ${rerun_args[*]} --renderer-path compute"
+  "target/release/gsplat-rerun ${rerun_args[*]} --renderer-path compute --hide-controls --capture-view-rect-json $output_dir/chair_rerun_compute_view.json"
 
-capture \
-  "chair_brush" \
-  "cargo run --manifest-path third_party/brush/Cargo.toml --locked --release -p brush-app --bin brush -- --with-viewer --camera-preset camera_presets/chair_example.json examples/brush_chair_30000steps.ply"
+python scripts/crop_view_rect.py \
+  --input "$output_dir/chair_rerun_cpu.png" \
+  --view-rect-json "$output_dir/chair_rerun_cpu_view.json" \
+  --output "$output_dir/chair_rerun_cpu_view.png"
+
+python scripts/crop_view_rect.py \
+  --input "$output_dir/chair_rerun_compute.png" \
+  --view-rect-json "$output_dir/chair_rerun_compute_view.json" \
+  --output "$output_dir/chair_rerun_compute_view.png"
+
+read brush_width brush_height < <(python - "$output_dir/chair_rerun_compute_view.json" <<'PY'
+import json, sys
+payload = json.load(open(sys.argv[1], encoding="utf-8"))
+rect = payload["rect_pixels"]
+print(rect["width"], rect["height"])
+PY
+)
+
+third_party/brush/target/release/brush-offscreen \
+  --ply examples/brush_chair_30000steps.ply \
+  --camera-preset camera_presets/chair_example.json \
+  --output "$output_dir/chair_brush_offscreen.png" \
+  --width "$brush_width" \
+  --height "$brush_height"
+
+python scripts/compare-chair-metrics.py \
+  --input-dir "$output_dir" \
+  --pair rerun_compute_view_vs_rerun_cpu_view=chair_rerun_compute_view.png,chair_rerun_cpu_view.png \
+  --pair rerun_compute_view_vs_brush_offscreen=chair_rerun_compute_view.png,chair_brush_offscreen.png \
+  --pair rerun_cpu_view_vs_brush_offscreen=chair_rerun_cpu_view.png,chair_brush_offscreen.png \
+  --crop 0,0,0,0 \
+  --note "This live-view gate crops the exact Rerun Spatial3D viewport before comparing." \
+  --note "Brush remains the renderer oracle via its offscreen renderer, not its live UI chrome."
 
 printf 'Wrote %s\n' "$output_dir"

@@ -7,6 +7,12 @@ struct ProjectUniformBuffer {
     pad: vec4u,
 };
 
+struct ScanUniformBuffer {
+    total_selected: u32,
+    block_count: u32,
+    pad: vec2u,
+};
+
 struct InstanceData {
     center_ndc: vec2f,
     ndc_depth: f32,
@@ -15,20 +21,52 @@ struct InstanceData {
     color_opacity: vec4f,
 };
 
+struct ProjectedTileSplat {
+    xy_px: vec2f,
+    conic_xyy_opacity: vec4f,
+    color_rgba: vec4f,
+    tile_bbox_min_max: vec4u,
+};
+
 @group(0) @binding(0) var<storage, read> means_world: array<vec4f>;
 @group(0) @binding(1) var<storage, read> quats_xyzw: array<vec4f>;
 @group(0) @binding(2) var<storage, read> scales_opacity: array<vec4f>;
 @group(0) @binding(3) var<storage, read> colors_dc: array<vec4f>;
 @group(0) @binding(4) var<storage, read> sh_coefficients: array<vec4f>;
 @group(0) @binding(5) var<storage, read> sorted_indices: array<u32>;
-@group(0) @binding(6) var<storage, read_write> out_instances: array<InstanceData>;
-@group(0) @binding(7) var<uniform> uniforms: ProjectUniformBuffer;
+@group(0) @binding(6) var<storage, read_write> project_output_instances: array<InstanceData>;
+@group(0) @binding(7) var<storage, read_write> visibility_flags: array<u32>;
+@group(0) @binding(8) var<uniform> project_uniforms: ProjectUniformBuffer;
+@group(0) @binding(9) var<storage, read_write> projected_tile_splats: array<ProjectedTileSplat>;
+@group(0) @binding(10) var<storage, read_write> projected_tile_hit_counts: array<u32>;
 
-const WORKGROUP_SIZE: u32 = 128u;
+@group(0) @binding(16) var<storage, read> scan_visibility_flags: array<u32>;
+@group(0) @binding(17) var<storage, read_write> local_offsets: array<u32>;
+@group(0) @binding(18) var<storage, read_write> block_offsets: array<u32>;
+@group(0) @binding(19) var<uniform> scan_uniforms: ScanUniformBuffer;
+
+@group(0) @binding(24) var<storage, read_write> block_sums_for_scan: array<u32>;
+@group(0) @binding(25) var<storage, read_write> draw_indirect_args: array<u32>;
+@group(0) @binding(26) var<uniform> scan_block_sums_uniforms: ScanUniformBuffer;
+
+@group(0) @binding(32) var<storage, read> compacted_temp_instances: array<InstanceData>;
+@group(0) @binding(33) var<storage, read> compacted_visibility_flags: array<u32>;
+@group(0) @binding(34) var<storage, read> compacted_local_offsets: array<u32>;
+@group(0) @binding(35) var<storage, read> compacted_block_offsets: array<u32>;
+@group(0) @binding(36) var<storage, read_write> compacted_out_instances: array<InstanceData>;
+@group(0) @binding(37) var<uniform> scatter_uniforms: ScanUniformBuffer;
+
+const PROJECT_WORKGROUP_SIZE: u32 = 128u;
+const COMPACTION_WORKGROUP_SIZE: u32 = 256u;
+const COMPACTION_BLOCK_SIZE: u32 = COMPACTION_WORKGROUP_SIZE * 2u;
+const INVALID_SORTED_INDEX: u32 = 0xffffffffu;
 const SH_C0: f32 = 0.2820947917738781f;
 const DEFAULT_SIGMA_COVERAGE: f32 = 3.0f;
 const BRUSH_COVARIANCE_BLUR_PX: f32 = 0.3f;
 const BRUSH_VISIBILITY_ALPHA_THRESHOLD: f32 = 1.0f / 255.0f;
+const TILE_WIDTH: u32 = 16u;
+
+var<workgroup> scan_scratch: array<u32, 512>;
 
 fn zero_instance() -> InstanceData {
     return InstanceData(
@@ -38,6 +76,19 @@ fn zero_instance() -> InstanceData {
         vec4f(0.0, 0.0, 0.0, 0.0),
         vec4f(0.0, 0.0, 0.0, 0.0),
     );
+}
+
+fn zero_projected_tile_splat() -> ProjectedTileSplat {
+    return ProjectedTileSplat(
+        vec2f(0.0, 0.0),
+        vec4f(0.0, 0.0, 0.0, 0.0),
+        vec4f(0.0, 0.0, 0.0, 0.0),
+        vec4u(0u, 0u, 0u, 0u),
+    );
+}
+
+fn linear_workgroup_id(workgroup_id: vec3u, num_workgroups: vec3u) -> u32 {
+    return workgroup_id.x + num_workgroups.x * workgroup_id.y;
 }
 
 fn quat_to_mat_xyzw(quat: vec4f) -> mat3x3f {
@@ -167,6 +218,70 @@ fn brush_bbox_extent_px(covariance_px: mat2x2f, power_threshold: f32) -> vec2f {
     );
 }
 
+fn tile_rect(tile: vec2u) -> vec4f {
+    let rect_min = vec2f(tile * TILE_WIDTH);
+    let rect_max = rect_min + f32(TILE_WIDTH);
+    return vec4f(rect_min.x, rect_min.y, rect_max.x, rect_max.y);
+}
+
+fn get_bbox(center: vec2f, dims: vec2f, bounds: vec2u) -> vec4u {
+    let min_corner = vec2u(clamp(center - dims, vec2f(0.0), vec2f(bounds)));
+    let max_corner = vec2u(clamp(center + dims + vec2f(1.0), vec2f(0.0), vec2f(bounds)));
+    return vec4u(min_corner, max_corner);
+}
+
+fn get_tile_bbox(pix_center: vec2f, pix_extent: vec2f, tile_bounds: vec2u) -> vec4u {
+    let tile_center = pix_center / f32(TILE_WIDTH);
+    let tile_extent = pix_extent / f32(TILE_WIDTH);
+    return get_bbox(tile_center, tile_extent, tile_bounds);
+}
+
+fn calc_sigma(mean: vec2f, conic: vec3f, pixel_coord: vec2f) -> f32 {
+    let delta = pixel_coord - mean;
+    return 0.5f * (conic.x * delta.x * delta.x + conic.z * delta.y * delta.y) + conic.y * delta.x * delta.y;
+}
+
+fn will_primitive_contribute(rect: vec4f, mean: vec2f, conic: vec3f, power_threshold: f32) -> bool {
+    let x_left = mean.x < rect.x;
+    let x_right = mean.x > rect.z;
+    let in_x_range = !(x_left || x_right);
+
+    let y_above = mean.y < rect.y;
+    let y_below = mean.y > rect.w;
+    let in_y_range = !(y_above || y_below);
+
+    if in_x_range && in_y_range {
+        return true;
+    }
+
+    let closest_corner = vec2f(
+        select(rect.z, rect.x, x_left),
+        select(rect.w, rect.y, y_above),
+    );
+    let width = rect.z - rect.x;
+    let height = rect.w - rect.y;
+    let d = vec2f(
+        select(-width, width, x_left),
+        select(-height, height, y_above),
+    );
+    let diff = mean - closest_corner;
+    let t_max = vec2f(
+        select(
+            clamp((d.x * conic.x * diff.x + d.x * conic.y * diff.y) / (d.x * conic.x * d.x), 0.0, 1.0),
+            0.0,
+            in_y_range,
+        ),
+        select(
+            clamp((d.y * conic.y * diff.x + d.y * conic.z * diff.y) / (d.y * conic.z * d.y), 0.0, 1.0),
+            0.0,
+            in_x_range,
+        ),
+    );
+    let max_contribution_point = closest_corner + t_max * d;
+    let max_power_in_tile = calc_sigma(mean, conic, max_contribution_point);
+    return max_power_in_tile <= power_threshold;
+}
+
 fn pixel_covariance_to_ndc(covariance_px: mat2x2f, viewport_size_px: vec2f) -> mat2x2f {
     let scale = vec2f(2.0f / max(viewport_size_px.x, 1.0), 2.0f / max(viewport_size_px.y, 1.0));
     let xx = covariance_px[0][0] * scale.x * scale.x;
@@ -275,33 +390,39 @@ fn evaluate_sh_rgb(view_direction: vec3f, degree: u32, base_index: u32) -> vec3f
 }
 
 @compute
-@workgroup_size(WORKGROUP_SIZE, 1, 1)
+@workgroup_size(PROJECT_WORKGROUP_SIZE, 1, 1)
 fn project_main(
     @builtin(workgroup_id) workgroup_id: vec3u,
     @builtin(num_workgroups) num_workgroups: vec3u,
     @builtin(local_invocation_index) local_index: u32,
 ) {
     let global_index =
-        (workgroup_id.x + num_workgroups.x * workgroup_id.y) * WORKGROUP_SIZE + local_index;
-    let total_selected = uniforms.sigma_and_counts.y;
+        linear_workgroup_id(workgroup_id, num_workgroups) * PROJECT_WORKGROUP_SIZE + local_index;
+    let total_selected = project_uniforms.sigma_and_counts.y;
     if global_index >= total_selected {
         return;
     }
 
-    out_instances[global_index] = zero_instance();
-    let splat_index = sorted_indices[global_index];
+    visibility_flags[global_index] = 0u;
+    project_output_instances[global_index] = zero_instance();
+    projected_tile_splats[global_index] = zero_projected_tile_splat();
+    projected_tile_hit_counts[global_index] = 0u;
 
+    let splat_index = sorted_indices[global_index];
+    if splat_index == INVALID_SORTED_INDEX {
+        return;
+    }
     let mean_world = means_world[splat_index].xyz;
     let quat = quats_xyzw[splat_index];
     let scale_opacity = scales_opacity[splat_index];
     let scale = max(scale_opacity.xyz, vec3f(1e-6));
     let base_opacity = scale_opacity.w;
-    let opacity_scale = max(bitcast<f32>(uniforms.pad.y), 0.0);
+    let opacity_scale = max(bitcast<f32>(project_uniforms.pad.y), 0.0);
     let effective_opacity = base_opacity * opacity_scale;
 
-    let mean_view = (uniforms.view_from_world * vec4f(mean_world, 1.0)).xyz;
+    let mean_view = (project_uniforms.view_from_world * vec4f(mean_world, 1.0)).xyz;
     let camera_depth = -mean_view.z;
-    if !(camera_depth > uniforms.viewport_and_near.z) {
+    if !(camera_depth > project_uniforms.viewport_and_near.z) {
         return;
     }
     if effective_opacity < BRUSH_VISIBILITY_ALPHA_THRESHOLD {
@@ -316,15 +437,15 @@ fn project_main(
     );
     let covariance_world = rotation * scale_diag * transpose(rotation);
     let view_linear = mat3x3f(
-        uniforms.view_from_world[0].xyz,
-        uniforms.view_from_world[1].xyz,
-        uniforms.view_from_world[2].xyz,
+        project_uniforms.view_from_world[0].xyz,
+        project_uniforms.view_from_world[1].xyz,
+        project_uniforms.view_from_world[2].xyz,
     );
-    let viewport_size_px = uniforms.viewport_and_near.xy;
+    let viewport_size_px = project_uniforms.viewport_and_near.xy;
     let pixel_center = viewport_size_px * 0.5;
     let focal_ndc = vec2f(
-        uniforms.projection_from_view[0].x,
-        uniforms.projection_from_view[1].y,
+        project_uniforms.projection_from_view[0].x,
+        project_uniforms.projection_from_view[1].y,
     );
     let focal_px = focal_ndc * pixel_center;
     let mean_camera = vec3f(mean_view.x, mean_view.y, camera_depth);
@@ -333,7 +454,7 @@ fn project_main(
         return;
     }
 
-    let sigma_coverage = bitcast<f32>(uniforms.sigma_and_counts.x);
+    let sigma_coverage = bitcast<f32>(project_uniforms.sigma_and_counts.x);
     let coverage_scale = max(sigma_coverage / DEFAULT_SIGMA_COVERAGE, 1e-4);
     let covariance_px = brush_covariance_in_pixels(
         covariance_world,
@@ -349,12 +470,14 @@ fn project_main(
         return;
     }
 
-    let extent_px = brush_bbox_extent_px(compensated_covariance_px, power_threshold) * coverage_scale;
+    let extent_px =
+        brush_bbox_extent_px(compensated_covariance_px, power_threshold) * coverage_scale;
     if !is_reasonable_vec2(extent_px) {
         return;
     }
+
     let radius_px = max(extent_px.x, extent_px.y);
-    if radius_px < uniforms.viewport_and_near.w {
+    if radius_px < project_uniforms.viewport_and_near.w {
         return;
     }
 
@@ -366,13 +489,14 @@ fn project_main(
     }
 
     let ndc_per_pixel = vec2f(
-        2.0f / max(viewport_size_px.x, 1.0),
-        2.0f / max(viewport_size_px.y, 1.0),
+        2.0 / max(viewport_size_px.x, 1.0),
+        2.0 / max(viewport_size_px.y, 1.0),
     );
     let center_ndc = (mean_px - pixel_center) * ndc_per_pixel;
     if !is_reasonable_vec2(center_ndc) {
         return;
     }
+
     let covariance_ndc = regularize_covariance(
         pixel_covariance_to_ndc(compensated_covariance_px, viewport_size_px),
     );
@@ -382,29 +506,173 @@ fn project_main(
         return;
     }
 
-    let clip = uniforms.projection_from_view * vec4f(mean_view, 1.0);
+    let clip = project_uniforms.projection_from_view * vec4f(mean_view, 1.0);
     let ndc_depth = clip.z / clip.w;
     if !is_reasonable_scalar(ndc_depth) {
         return;
     }
 
     let inverse_cov = inverse_2x2(covariance_ndc);
-    let has_sh = uniforms.pad.x != 0u;
+    let has_sh = project_uniforms.pad.x != 0u;
     var color = max(colors_dc[splat_index].xyz, vec3f(0.0));
     if has_sh {
-        let camera_position = uniforms.camera_world_position.xyz;
+        let camera_position = project_uniforms.camera_world_position.xyz;
         let view_direction = safe_normalize(mean_world - camera_position);
-        let coeffs_per_channel = uniforms.sigma_and_counts.z;
-        let sh_degree = uniforms.sigma_and_counts.w;
+        let coeffs_per_channel = project_uniforms.sigma_and_counts.z;
+        let sh_degree = project_uniforms.sigma_and_counts.w;
         let coeff_base = splat_index * coeffs_per_channel;
         color = evaluate_sh_rgb(view_direction, sh_degree, coeff_base);
     }
 
-    out_instances[global_index] = InstanceData(
+    project_output_instances[global_index] = InstanceData(
         center_ndc,
         ndc_depth,
         radius_ndc,
         vec4f(inverse_cov[0][0], inverse_cov[1][0], inverse_cov[1][1], 0.0),
         vec4f(color, base_opacity),
     );
+    let conic_px = inverse_2x2(compensated_covariance_px);
+    let tile_bounds = vec2u(
+        u32(ceil(viewport_size_px.x / f32(TILE_WIDTH))),
+        u32(ceil(viewport_size_px.y / f32(TILE_WIDTH))),
+    );
+    let tile_bbox = get_tile_bbox(mean_px, extent_px, tile_bounds);
+    let tile_bbox_min = tile_bbox.xy;
+    let tile_bbox_max = tile_bbox.zw;
+    let tile_bbox_width = tile_bbox_max.x - tile_bbox_min.x;
+    let num_tiles_bbox = (tile_bbox_max.y - tile_bbox_min.y) * tile_bbox_width;
+    var num_tiles_hit = 0u;
+    let conic_packed = vec3f(conic_px[0][0], conic_px[1][0], conic_px[1][1]);
+    projected_tile_splats[global_index] = ProjectedTileSplat(
+        mean_px,
+        vec4f(conic_packed, base_opacity),
+        vec4f(color, base_opacity),
+        tile_bbox,
+    );
+    for (var tile_idx = 0u; tile_idx < num_tiles_bbox; tile_idx++) {
+        let tx = (tile_idx % tile_bbox_width) + tile_bbox_min.x;
+        let ty = (tile_idx / tile_bbox_width) + tile_bbox_min.y;
+        let rect = tile_rect(vec2u(tx, ty));
+        if will_primitive_contribute(rect, mean_px, conic_packed, power_threshold) {
+            num_tiles_hit += 1u;
+        }
+    }
+    projected_tile_hit_counts[global_index] = num_tiles_hit;
+    visibility_flags[global_index] = 1u;
+}
+
+@compute
+@workgroup_size(COMPACTION_WORKGROUP_SIZE, 1, 1)
+fn scan_blocks_main(
+    @builtin(workgroup_id) workgroup_id: vec3u,
+    @builtin(num_workgroups) num_workgroups: vec3u,
+    @builtin(local_invocation_index) local_index: u32,
+) {
+    let block_index = linear_workgroup_id(workgroup_id, num_workgroups);
+    if block_index >= scan_uniforms.block_count {
+        return;
+    }
+
+    let base = block_index * COMPACTION_BLOCK_SIZE;
+    let local0 = local_index;
+    let local1 = local_index + COMPACTION_WORKGROUP_SIZE;
+    let global0 = base + local0;
+    let global1 = base + local1;
+
+    let flag0 = select(0u, scan_visibility_flags[global0], global0 < scan_uniforms.total_selected);
+    let flag1 = select(0u, scan_visibility_flags[global1], global1 < scan_uniforms.total_selected);
+    scan_scratch[local0] = flag0;
+    scan_scratch[local1] = flag1;
+    workgroupBarrier();
+
+    var step = 1u;
+    loop {
+        if step >= COMPACTION_BLOCK_SIZE {
+            break;
+        }
+
+        let add0 = select(0u, scan_scratch[local0 - step], local0 >= step);
+        let add1 = select(0u, scan_scratch[local1 - step], local1 >= step);
+        workgroupBarrier();
+        scan_scratch[local0] += add0;
+        scan_scratch[local1] += add1;
+        workgroupBarrier();
+        step *= 2u;
+    }
+
+    if global0 < scan_uniforms.total_selected {
+        local_offsets[global0] = scan_scratch[local0] - flag0;
+    }
+    if global1 < scan_uniforms.total_selected {
+        local_offsets[global1] = scan_scratch[local1] - flag1;
+    }
+    if local_index == COMPACTION_WORKGROUP_SIZE - 1u {
+        block_offsets[block_index] = scan_scratch[COMPACTION_BLOCK_SIZE - 1u];
+    }
+}
+
+@compute
+@workgroup_size(COMPACTION_WORKGROUP_SIZE, 1, 1)
+fn scan_block_sums_main(@builtin(local_invocation_index) local_index: u32) {
+    let block_count = scan_block_sums_uniforms.block_count;
+    let local0 = local_index;
+    let local1 = local_index + COMPACTION_WORKGROUP_SIZE;
+
+    let block_sum0 = select(0u, block_sums_for_scan[local0], local0 < block_count);
+    let block_sum1 = select(0u, block_sums_for_scan[local1], local1 < block_count);
+    scan_scratch[local0] = block_sum0;
+    scan_scratch[local1] = block_sum1;
+    workgroupBarrier();
+
+    var step = 1u;
+    loop {
+        if step >= COMPACTION_BLOCK_SIZE {
+            break;
+        }
+
+        let add0 = select(0u, scan_scratch[local0 - step], local0 >= step);
+        let add1 = select(0u, scan_scratch[local1 - step], local1 >= step);
+        workgroupBarrier();
+        scan_scratch[local0] += add0;
+        scan_scratch[local1] += add1;
+        workgroupBarrier();
+        step *= 2u;
+    }
+
+    if local0 < block_count {
+        block_sums_for_scan[local0] = scan_scratch[local0] - block_sum0;
+    }
+    if local1 < block_count {
+        block_sums_for_scan[local1] = scan_scratch[local1] - block_sum1;
+    }
+
+    workgroupBarrier();
+    if local_index == 0u {
+        let total_visible = select(0u, scan_scratch[block_count - 1u], block_count > 0u);
+        draw_indirect_args[0] = 6u;
+        draw_indirect_args[1] = total_visible;
+        draw_indirect_args[2] = 0u;
+        draw_indirect_args[3] = 0u;
+    }
+}
+
+@compute
+@workgroup_size(PROJECT_WORKGROUP_SIZE, 1, 1)
+fn scatter_main(
+    @builtin(workgroup_id) workgroup_id: vec3u,
+    @builtin(num_workgroups) num_workgroups: vec3u,
+    @builtin(local_invocation_index) local_index: u32,
+) {
+    let global_index =
+        linear_workgroup_id(workgroup_id, num_workgroups) * PROJECT_WORKGROUP_SIZE + local_index;
+    if global_index >= scatter_uniforms.total_selected {
+        return;
+    }
+    if compacted_visibility_flags[global_index] == 0u {
+        return;
+    }
+
+    let block_index = global_index / COMPACTION_BLOCK_SIZE;
+    let dst_index = compacted_block_offsets[block_index] + compacted_local_offsets[global_index];
+    compacted_out_instances[dst_index] = compacted_temp_instances[global_index];
 }

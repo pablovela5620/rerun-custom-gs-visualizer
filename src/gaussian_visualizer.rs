@@ -7,7 +7,7 @@ use rayon::prelude::*;
 use re_sdk_types::blueprint::archetypes::EyeControls3D;
 use re_sdk_types::components::{Position3D, Vector3D};
 use re_view::{DataResultQuery as _, VisualizerInstructionQueryResults};
-use re_view_spatial::TransformTreeContext;
+use re_view_spatial::{SpatialViewState, TransformTreeContext};
 use re_viewer_context::{
     AppOptions, IdentifiedViewSystem, ViewContext, ViewContextCollection, ViewQuery,
     ViewSystemExecutionError, ViewSystemIdentifier, VisualizerExecutionOutput, VisualizerQueryInfo,
@@ -138,10 +138,16 @@ impl VisualizerSystem for GaussianSplatVisualizer {
             let mut shared_state = shared.lock().unwrap();
             shared_state.stats.visible_splats = 0;
             shared_state.stats.drawn_splats = 0;
+            shared_state.stats.tile_intersections = 0;
             shared_state.stats.cache_hits = 0;
             shared_state.stats.cache_misses = 0;
             shared_state.stats.timings = FrameTimingStats::default();
             return Ok(VisualizerExecutionOutput::default());
+        }
+
+        {
+            let mut shared_state = shared.lock().unwrap();
+            shared_state.stats.tile_intersections = 0;
         }
 
         let mut output = VisualizerExecutionOutput::default();
@@ -196,7 +202,7 @@ impl VisualizerSystem for GaussianSplatVisualizer {
             };
 
             let bounds = approximate_bounds_from_results(centers.slice::<[f32; 3]>());
-            let camera = camera_from_blueprint(ctx, query, bounds)
+            let camera = camera_from_live_view(ctx, query, bounds)
                 .unwrap_or_else(|| fallback_camera(bounds));
 
             let transform = transforms
@@ -344,6 +350,8 @@ where
         }
     }
 
+    let bounds_world = approximate_bounds_from_points(&means_world);
+
     RenderGaussianCloud {
         means_world: Arc::from(means_world),
         quats: Arc::from(quats_world),
@@ -351,7 +359,20 @@ where
         opacities: Arc::from(opacities_world),
         colors_dc: Arc::from(colors_world),
         sh_coeffs: sh_coefficients,
+        bounds_world,
     }
+}
+
+fn approximate_bounds_from_points(points: &[Vec3]) -> Option<(Vec3, Vec3)> {
+    let mut min = Vec3::splat(f32::INFINITY);
+    let mut max = Vec3::splat(f32::NEG_INFINITY);
+
+    for point in points {
+        min = min.min(*point);
+        max = max.max(*point);
+    }
+
+    min.is_finite().then_some((min, max))
 }
 
 fn rebuild_visible_indices(
@@ -651,6 +672,50 @@ fn rerun_color_to_rgb(color: u32) -> [f32; 3] {
     [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0]
 }
 
+fn camera_from_live_view(
+    ctx: &ViewContext<'_>,
+    query: &ViewQuery<'_>,
+    bounds: Option<(Vec3, Vec3)>,
+) -> Option<CameraApproximation> {
+    if let Some(camera) = camera_from_spatial_view_state(ctx, query) {
+        return Some(camera);
+    }
+
+    camera_from_blueprint(ctx, query, bounds)
+}
+
+fn camera_from_spatial_view_state(
+    ctx: &ViewContext<'_>,
+    query: &ViewQuery<'_>,
+) -> Option<CameraApproximation> {
+    let spatial_view_state = ctx
+        .view_state
+        .as_any()
+        .downcast_ref::<SpatialViewState>()?;
+    let eye = spatial_view_state.state_3d.eye_state.last_eye?;
+    let vertical_fov = eye.fov_y?;
+    let viewport_size_px = published_viewport_size_px(ctx, query)?;
+    let aspect_ratio = (viewport_size_px.x / viewport_size_px.y.max(1.0)).max(1e-4);
+    let near_plane = eye.near();
+    let view_from_world_iso = eye.world_from_rub_view.inverse();
+    let view_from_world = glam::Affine3A::from_mat4(view_from_world_iso.to_mat4());
+    let projection_from_view =
+        glam::Mat4::perspective_infinite_rh(vertical_fov, aspect_ratio, near_plane);
+    let world_position = eye.pos_in_world();
+    let forward = eye.forward_in_world();
+
+    Some(CameraApproximation {
+        view_from_world,
+        projection_from_view,
+        world_position,
+        forward,
+        viewport_size_px,
+        aspect_ratio,
+        near_plane,
+        vertical_fov,
+    })
+}
+
 fn camera_from_blueprint(
     ctx: &ViewContext<'_>,
     query: &ViewQuery<'_>,
@@ -682,15 +747,39 @@ fn camera_from_blueprint(
         .filter(|up| up.length_squared() > 1e-6)
         .unwrap_or(Vec3::Y);
 
-    let viewport_rect = ctx.egui_ctx().content_rect();
-    let viewport_size_px = viewport_rect.size() * ctx.egui_ctx().pixels_per_point();
+    let viewport_size_px = published_viewport_size_px(ctx, query).unwrap_or_else(|| {
+        let viewport_rect = ctx.egui_ctx().content_rect();
+        let viewport_size_px = viewport_rect.size() * ctx.egui_ctx().pixels_per_point();
+        Vec2::new(viewport_size_px.x.max(1.0), viewport_size_px.y.max(1.0))
+    });
     Some(make_camera_approximation(
         position,
         look_target,
         up.normalize_or_zero(),
         55.0_f32.to_radians(),
-        Vec2::new(viewport_size_px.x.max(1.0), viewport_size_px.y.max(1.0)),
+        viewport_size_px,
         0.01,
+    ))
+}
+
+fn published_viewport_size_px(ctx: &ViewContext<'_>, query: &ViewQuery<'_>) -> Option<Vec2> {
+    let view_info = ctx.egui_ctx().memory_mut(|memory| {
+        memory
+            .caches
+            .cache::<re_viewer_context::ViewRectPublisher>()
+            .get(&query.view_id)
+            .cloned()
+    })?;
+    let rect = view_info.rect.shrink(2.5);
+    if !rect.is_positive() {
+        return None;
+    }
+
+    let pixels_per_point = ctx.egui_ctx().pixels_per_point();
+    let viewport_size_px = rect.size() * pixels_per_point;
+    Some(Vec2::new(
+        viewport_size_px.x.max(1.0),
+        viewport_size_px.y.max(1.0),
     ))
 }
 

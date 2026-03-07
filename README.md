@@ -6,8 +6,9 @@ Native Rust Gaussian splat viewer built on top of Rerun 0.30.0. V1 extends the b
 
 - One static GraphDECO/Brush-style Gaussian `.ply` file.
 - View-dependent SH shading up to degree 4 when coefficients are present.
-- GPU compute projection on capable backends, with CPU fallback on constrained ones.
-- Screen-space projected splat rendering with instanced quads.
+- Brush-style GPU exact projection, SH shading, and compaction on capable backends.
+- Brush-style tile-intersection prep stages are partially ported and kept in-tree for later activation.
+- CPU/instance fallback on constrained backends.
 - Separate debug overlay via built-in `Ellipsoids3D`.
 - Optional COLMAP sparse overlay from text `cameras.txt`, `images.txt`, and `points3D.txt`.
 - Optional source image logging if an `images/` folder exists or `--images` is provided.
@@ -17,7 +18,6 @@ Native Rust Gaussian splat viewer built on top of Rerun 0.30.0. V1 extends the b
 
 - `.compressed.ply`.
 - Animated `.zip` splats or timelines.
-- GPU tile binning / tile-local rasterization.
 - Exact interoperability with every other transparent primitive in Rerun.
 - COLMAP binary files, rigs, or advanced camera models.
 
@@ -31,15 +31,14 @@ The loader converts every supported input format into a single `GaussianSet` mod
 - `f_dc_*` values are converted to RGB using the SH DC constant.
 - `f_rest_*` values are preserved and evaluated per visible splat using the same SH basis ordering Brush uses.
 
-At render time the custom visualizer queries `GaussianSplats3D` batches from the built-in spatial view, approximates the active camera from the current 3D eye controls, then:
+At render time the custom visualizer queries `GaussianSplats3D` batches from the built-in spatial view, reads the live Spatial3D eye state and published view rect when available, then:
 
 1. Builds a 3D covariance from quaternion plus anisotropic scale.
-2. Builds a candidate list on CPU from cached world-space data.
-3. Preserves depth order on CPU so blending stays stable and predictable.
-4. On compute-capable backends, projects/culls/shades in GPU compute and writes the projected instances directly into the final draw buffer.
-5. On constrained backends, falls back to the CPU projection path.
+2. On compute-capable backends, runs the exact GPU projection path, evaluates SH on GPU, and compacts visible splats for the live instance draw.
+3. Keeps Brush-aligned tile-intersection prep buffers available for staged renderer work, but does not currently switch the normal viewer over to the experimental live tile raster path.
+4. On constrained backends, falls back to the CPU projection path.
 
-The WGSL shader expands each instance into a quad and evaluates the 2D Gaussian in the fragment stage with premultiplied alpha compositing.
+The live compute path is still structurally closer to Brush than the original CPU-only instanced-quad path, while staying inside Rerun's built-in `Spatial3DView`.
 
 When the active `wgpu` backend does not support compute storage buffers for this renderer path, the app automatically falls back to the CPU projection path instead of failing at startup. This keeps the viewer usable on constrained EGL/GLES setups while preserving the compute path on capable Vulkan/Metal/DX12 backends.
 
@@ -69,6 +68,11 @@ pixi run example-splat
 pixi run example-chair
 pixi run bench-reference
 pixi run compare-chair
+pixi run compare-chair-orbit
+pixi run compare-chair-offscreen
+pixi run check-example-chair
+pixi run validate-reference
+pixi run validate-reference-strong
 pixi run brush-build
 pixi run brush-train-chair
 pixi run view-ply-brush -- /absolute/path/to/scene.ply
@@ -127,7 +131,8 @@ Benchmark the current performance reference on this machine:
 pixi run bench-reference
 ```
 
-That task forces Vulkan, disables vsync for the benchmark window, writes a JSON report under
+That task forces Vulkan, disables vsync for the benchmark window, hides the custom control panel so
+it measures the renderer rather than the UI chrome, and writes a JSON report under
 `.artifacts/bench/chair_reference.json`, and is the default benchmark target going forward.
 
 Open the same chair reference directly in Brush:
@@ -138,14 +143,89 @@ pixi run example-chair-brush
 
 Both `example-chair` tasks use `camera_presets/chair_example.json` for the same reason.
 
-Capture the shared chair preset in Brush, Rerun CPU mode, and Rerun compute mode:
+Capture the shared chair preset in Rerun CPU mode and Rerun compute mode, crop the exact Spatial3D viewport, and compare those cropped live outputs against a size-matched Brush offscreen render:
 
 ```bash
 pixi run compare-chair
 ```
 
-That task writes screenshots and logs under `.artifacts/render_compare/`.
+That task writes screenshots, exported view-rect JSON, cropped viewport images, and `metrics.json`
+under `.artifacts/render_compare/`.
+Brush stays the oracle through its offscreen renderer rather than its live UI layout.
 It is currently Linux-only because it uses `xvfb` plus X11 capture.
+
+Render the shared chair preset directly through both offscreen renderers:
+
+```bash
+pixi run compare-chair-offscreen
+```
+
+That task is cross-platform and is now the primary quality gate when changing projection or
+rasterization code. It writes images, diff images, and `metrics.json` under
+`.artifacts/render_compare_offscreen/`.
+
+Smoke-test the actual user-facing Linux viewer command and fail if the captured frame is effectively
+black:
+
+```bash
+pixi run check-example-chair
+```
+
+That task literally launches `pixi run example-chair` under `xvfb`, captures a frame, and checks
+basic luma statistics under `.artifacts/example_smoke/`.
+
+Run the stronger live smoke test over a 20-frame orbit around the chair:
+
+```bash
+pixi run compare-chair-orbit
+```
+
+That task captures a 20-frame orbit in live Rerun compute mode, crops the exact Spatial3D viewport
+for each frame, renders size-matched Brush offscreen references, and also keeps the offscreen
+renderer-to-renderer oracle across the same orbit. It writes aggregate metrics under
+`.artifacts/render_compare_orbit/` and is the main guardrail against live-view regressions that
+only show up while moving the camera.
+Like `compare-chair`, it is currently Linux-only because it uses `xvfb` plus X11 capture.
+
+Validate the current chair reference against the repo thresholds:
+
+```bash
+pixi run validate-reference
+```
+
+Current hard thresholds are:
+
+- `check-example-chair`: captured frame must pass the black-screen luma test
+- `bench-reference`: `observed_fps >= 75`
+- `compare-chair-offscreen`: `PSNR >= 35 dB`
+- `compare-chair-offscreen`: `MAE <= 1.0`
+
+Run the stronger Linux-only validation, including the 20-view offscreen orbit oracle:
+
+```bash
+pixi run validate-reference-strong
+```
+
+That adds these orbit thresholds on top of the normal validation:
+
+- `compare-chair-orbit` offscreen family: `mean PSNR >= 35 dB`
+- `compare-chair-orbit` offscreen family: `max MAE <= 1.0`
+
+`compare-chair` and `compare-chair-orbit` remain noisier than the offscreen oracle because they
+still include live window capture and presentation, but they now crop the exact Spatial3D viewport
+and no longer depend on Brush's live UI chrome.
+
+Render an arbitrary PLY through the repo's offscreen reference path:
+
+```bash
+pixi run render-offscreen -- --ply /absolute/path/to/scene.ply --camera-preset /absolute/path/to/preset.json --output /absolute/path/to/out.png
+```
+
+Render the same PLY through Brush's offscreen renderer:
+
+```bash
+pixi run render-offscreen-brush -- --ply /absolute/path/to/scene.ply --camera-preset /absolute/path/to/preset.json --output /absolute/path/to/out.png
+```
 
 Download that same reference back from Hugging Face:
 
@@ -230,13 +310,13 @@ The left panel exposes:
 
 ## Known limitations
 
-- The CPU projection path currently approximates the active Rerun camera from the Spatial3D eye-control blueprint rather than reading the exact internal renderer camera state.
-- Camera preset support currently seeds pose through `EyeControls3D`; Rerun still uses the built-in Spatial3D default perspective FOV, so the checked-in comparison presets use `55` degrees to match it.
+- Camera preset support still seeds pose through `EyeControls3D`; the live renderer now reads the active Spatial3D eye state and published view rect when available, but Rerun still uses the built-in Spatial3D default perspective FOV, so the checked-in comparison presets use `55` degrees to match it.
 - The highest-value benchmark path is now `pixi run bench-reference`, which uses the checked-in chair export as the stable performance target.
 - The debug ellipsoid overlay is capped and downsampled intentionally.
 - Only the common static PLY layout is supported in V1.
 - Brush still uses its own renderer and training pipeline, so exact blending and tonality may differ from this viewer even when both consume the same exported SH `.ply`.
 - Dense high-quality exports such as `examples/brush_chair_30000steps.ply` still reveal a background/tone/blending gap versus Brush, but the current CPU and compute Rerun paths now match each other closely again from the shared chair preset.
+- The new offscreen comparison path shows the repo's current CPU reference math is already close to Brush for the shared chair preset; the remaining visible gap is primarily in the live viewer/render path rather than PLY decode or SH math.
 - Some Linux EGL/GLES backends report `max_storage_buffers_per_shader_stage == 0`; those machines now fall back to CPU projection automatically, which is slower than the compute path.
 - The app uses one entity per splat cloud, not per splat.
 
@@ -252,6 +332,6 @@ The left panel exposes:
 
 ## M2 priorities
 
-1. Replace the approximate camera bridge with exact Spatial3D render-camera data from Rerun internals.
+1. Add a direct GPU/offscreen harness for the live compute renderer so the exact live renderer path can be compared against Brush without window-capture noise.
 2. Add optional `.compressed.ply` support without changing the canonical model.
-3. Reintroduce GPU compaction/binning only behind image-comparison checks against Brush and the CPU path.
+3. Port Brush's live tile/intersection/raster pipeline behind the new offscreen quality gate and the chair benchmark.

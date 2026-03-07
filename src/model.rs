@@ -50,6 +50,7 @@ pub struct RenderGaussianCloud {
     pub opacities: Arc<[f32]>,
     pub colors_dc: Arc<[[f32; 3]]>,
     pub sh_coeffs: Option<RenderShCoefficients>,
+    pub bounds_world: Option<(Vec3, Vec3)>,
 }
 
 impl RenderGaussianCloud {
@@ -237,6 +238,7 @@ pub struct RenderStats {
     pub total_splats: usize,
     pub visible_splats: usize,
     pub drawn_splats: usize,
+    pub tile_intersections: usize,
     pub cache_hits: usize,
     pub cache_misses: usize,
     pub timings: FrameTimingStats,

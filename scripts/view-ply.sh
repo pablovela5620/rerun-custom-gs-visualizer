@@ -20,4 +20,4 @@ shift
 
 gsplat_prepare_args --ply "$ply_path" "$@"
 
-exec cargo run --release -- "${GSPLAT_ARGS[@]}"
+exec cargo run --release --bin gsplat-rerun -- "${GSPLAT_ARGS[@]}"

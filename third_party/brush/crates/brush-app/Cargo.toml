@@ -16,6 +16,10 @@ crate-type = ["cdylib", "rlib"]
 name = "brush"
 path = "src/bin.rs"
 
+[[bin]]
+name = "brush-offscreen"
+path = "src/offscreen.rs"
+
 [features]
 default = ["training"]
 
@@ -28,8 +32,11 @@ debug-validation = ["brush-ui/debug-validation"]
 brush-ui.path = "../brush-ui"
 brush-vfs.path = "../brush-vfs"
 brush-process = { path = "../brush-process" }
+brush-render.path = "../brush-render"
+brush-serde.path = "../brush-serde"
 
 burn-cubecl.workspace = true
+burn.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
 
@@ -42,6 +49,7 @@ log.workspace = true
 glam.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+image.workspace = true
 
 tracing-subscriber = { workspace = true, optional = true }
 tracing-tracy = { workspace = true, optional = true }

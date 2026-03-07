@@ -11,16 +11,18 @@ use re_sdk::sink::CallbackSink;
 use re_sdk_types::View as _;
 use re_sdk_types::archetypes::Pinhole;
 use re_sdk_types::blueprint::archetypes::{
-    ContainerBlueprint, EyeControls3D, PanelBlueprint, TimePanelBlueprint, ViewBlueprint,
-    ViewContents, ViewportBlueprint,
+    Background, ContainerBlueprint, EyeControls3D, LineGrid3D, PanelBlueprint, SpatialInformation,
+    TimePanelBlueprint, ViewBlueprint, ViewContents, ViewportBlueprint,
 };
 use re_sdk_types::blueprint::components::{
-    ActiveTab, AutoLayout, AutoViews, ContainerKind, PanelState, RootContainer, ViewClass,
-    ViewOrigin,
+    ActiveTab, AutoLayout, AutoViews, BackgroundKind, ContainerKind, PanelState, RootContainer,
+    ViewClass, ViewOrigin,
 };
 use re_sdk_types::components::PinholeProjection;
-use re_sdk_types::components::{Name, Position3D, Vector3D, Visible};
-use re_sdk_types::datatypes::{Bool, EntityPath as BlueprintEntityPath, Uuid as BlueprintUuid};
+use re_sdk_types::components::{Color as BlueprintColor, Name, Position3D, Vector3D, Visible};
+use re_sdk_types::datatypes::{
+    Bool, EntityPath as BlueprintEntityPath, Rgba32, Uuid as BlueprintUuid,
+};
 use re_viewer::external::{eframe, egui};
 use serde::Serialize;
 
@@ -68,6 +70,12 @@ pub struct CliArgs {
 
     #[arg(long)]
     pub benchmark_json: Option<PathBuf>,
+
+    #[arg(long, default_value_t = false)]
+    pub hide_controls: bool,
+
+    #[arg(long)]
+    pub capture_view_rect_json: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, Default, ValueEnum)]
@@ -97,6 +105,8 @@ pub struct GsplatApp {
     status_line: String,
     last_error: Option<String>,
     benchmark: Option<BenchmarkRun>,
+    show_controls: bool,
+    capture_view_rect_json: Option<PathBuf>,
 }
 
 struct BenchmarkRun {
@@ -108,6 +118,7 @@ struct BenchmarkRun {
     cpu_total_ms_sum: f64,
     visible_splats_sum: u64,
     drawn_splats_sum: u64,
+    tile_intersections_sum: u64,
     finished: bool,
 }
 
@@ -122,8 +133,26 @@ struct BenchmarkReport {
     average_cpu_total_ms: f32,
     average_visible_splats: f32,
     average_drawn_splats: f32,
+    average_tile_intersections: f32,
     observed_fps: f32,
     cpu_submit_fps_estimate: f32,
+}
+
+#[derive(Debug, Serialize)]
+struct CapturedViewRect {
+    view_name: String,
+    pixels_per_point: f32,
+    rect_points_min: [f32; 2],
+    rect_points_max: [f32; 2],
+    rect_pixels: PixelRect,
+}
+
+#[derive(Debug, Serialize)]
+struct PixelRect {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
 }
 
 impl BenchmarkRun {
@@ -137,6 +166,7 @@ impl BenchmarkRun {
             cpu_total_ms_sum: 0.0,
             visible_splats_sum: 0,
             drawn_splats_sum: 0,
+            tile_intersections_sum: 0,
             finished: false,
         }
     }
@@ -158,6 +188,11 @@ impl BenchmarkRun {
         } else {
             self.drawn_splats_sum as f32 / self.samples as f32
         };
+        let average_tile_intersections = if self.samples == 0 {
+            0.0
+        } else {
+            self.tile_intersections_sum as f32 / self.samples as f32
+        };
 
         BenchmarkReport {
             renderer_path: renderer.renderer_path.label().to_owned(),
@@ -169,6 +204,7 @@ impl BenchmarkRun {
             average_cpu_total_ms,
             average_visible_splats,
             average_drawn_splats,
+            average_tile_intersections,
             observed_fps: self.samples as f32 / sample_duration_seconds,
             cpu_submit_fps_estimate: if average_cpu_total_ms > 0.0 {
                 1000.0 / average_cpu_total_ms
@@ -220,6 +256,8 @@ impl GsplatApp {
             benchmark: args.benchmark_seconds.map(|seconds| {
                 BenchmarkRun::new(seconds, args.benchmark_warmup_seconds, args.benchmark_json)
             }),
+            show_controls: !args.hide_controls && args.benchmark_seconds.is_none(),
+            capture_view_rect_json: args.capture_view_rect_json,
         };
 
         if let Err(err) = app.reload_from_sources() {
@@ -268,6 +306,7 @@ impl GsplatApp {
             benchmark.cpu_total_ms_sum += f64::from(stats.timings.cpu_total_ms);
             benchmark.visible_splats_sum += stats.visible_splats as u64;
             benchmark.drawn_splats_sum += stats.drawn_splats as u64;
+            benchmark.tile_intersections_sum += stats.tile_intersections as u64;
         }
 
         if elapsed_seconds < benchmark.total_seconds {
@@ -468,6 +507,10 @@ impl GsplatApp {
     }
 
     fn controls_ui(&mut self, ctx: &egui::Context) {
+        if !self.show_controls {
+            return;
+        }
+
         let (stats, renderer_diagnostics, mut controls) = {
             let shared_state = SHARED_RENDER_STATE.lock().unwrap();
             (
@@ -492,6 +535,7 @@ impl GsplatApp {
                 ui.label(format!("Loaded splats: {}", stats.total_splats));
                 ui.label(format!("Visible splats: {}", stats.visible_splats));
                 ui.label(format!("Drawn splats: {}", stats.drawn_splats));
+                ui.label(format!("Tile intersections: {}", stats.tile_intersections));
                 ui.label(format!(
                     "Batch cache hits/misses: {}/{}",
                     stats.cache_hits, stats.cache_misses
@@ -642,6 +686,7 @@ impl eframe::App for GsplatApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.controls_ui(ctx);
         eframe::App::update(&mut self.viewer, ctx, frame);
+        self.write_view_rect_capture(ctx);
         self.update_benchmark(ctx);
     }
 }
@@ -666,8 +711,53 @@ fn capped_debug_ellipsoids(
 }
 
 const STARTUP_VIEW_ID_STR: &str = "11111111-1111-1111-1111-111111111111";
+const STARTUP_VIEW_ID_BYTES: [u8; 16] = [0x11; 16];
 const STARTUP_CONTAINER_ID_STR: &str = "22222222-2222-2222-2222-222222222222";
 const STARTUP_CONTAINER_ID_BYTES: [u8; 16] = [0x22; 16];
+
+impl GsplatApp {
+    fn write_view_rect_capture(&self, ctx: &egui::Context) {
+        let Some(path) = &self.capture_view_rect_json else {
+            return;
+        };
+        let Some(capture) = startup_view_rect_capture(ctx) else {
+            return;
+        };
+        if let Err(err) = write_view_rect_capture(path, &capture) {
+            re_log::warn_once!("failed to write view rect capture to {}: {err}", path.display());
+        }
+    }
+}
+
+fn startup_view_rect_capture(ctx: &egui::Context) -> Option<CapturedViewRect> {
+    let view_id = re_viewer_context::ViewId::from_bytes(STARTUP_VIEW_ID_BYTES);
+    let published = ctx.memory_mut(|mem| {
+        mem.caches
+            .cache::<re_viewer_context::ViewRectPublisher>()
+            .get(&view_id)
+            .cloned()
+    })?;
+    let rect = published.rect.shrink(2.5);
+    let pixels_per_point = ctx.pixels_per_point();
+    let rect_min_px = rect.min * pixels_per_point;
+    let rect_max_px = rect.max * pixels_per_point;
+    let x = rect_min_px.x.floor().max(0.0) as u32;
+    let y = rect_min_px.y.floor().max(0.0) as u32;
+    let max_x = rect_max_px.x.ceil().max(x as f32) as u32;
+    let max_y = rect_max_px.y.ceil().max(y as f32) as u32;
+    Some(CapturedViewRect {
+        view_name: published.name,
+        pixels_per_point,
+        rect_points_min: [rect.min.x, rect.min.y],
+        rect_points_max: [rect.max.x, rect.max.y],
+        rect_pixels: PixelRect {
+            x,
+            y,
+            width: max_x.saturating_sub(x),
+            height: max_y.saturating_sub(y),
+        },
+    })
+}
 
 fn send_startup_blueprint(
     recording: &rerun::RecordingStream,
@@ -689,6 +779,20 @@ fn send_startup_blueprint(
             .with_display_name(Name("Scene".into()))
             .with_space_origin(ViewOrigin(WORLD_ROOT.into()))
             .with_visible(Visible(Bool(true))),
+    )?;
+    blueprint.log(
+        format!("{view_path}/Background"),
+        &Background::new(BackgroundKind::SolidColor).with_color(BlueprintColor(Rgba32(0x000000ff))),
+    )?;
+    blueprint.log(
+        format!("{view_path}/LineGrid3D"),
+        &LineGrid3D::new().with_visible(false),
+    )?;
+    blueprint.log(
+        format!("{view_path}/SpatialInformation"),
+        &SpatialInformation::update_fields()
+            .with_show_axes(false)
+            .with_show_bounding_box(false),
     )?;
 
     if let Some(preset) = preset {
@@ -961,6 +1065,15 @@ fn write_benchmark_report(path: &Path, report: &BenchmarkReport) -> anyhow::Resu
     Ok(())
 }
 
+fn write_view_rect_capture(path: &Path, capture: &CapturedViewRect) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(capture)?;
+    std::fs::write(path, json)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{BenchmarkRun, high_perf_wgpu_options, native_options};
@@ -973,6 +1086,7 @@ mod tests {
         benchmark.cpu_total_ms_sum = 600.0;
         benchmark.visible_splats_sum = 90_000;
         benchmark.drawn_splats_sum = 60_000;
+        benchmark.tile_intersections_sum = 120_000;
 
         let report = benchmark.report(&RendererDiagnostics {
             renderer_path: RendererPath::ComputeProjection,
@@ -987,6 +1101,7 @@ mod tests {
         assert!((report.average_cpu_total_ms - 2.0).abs() < 1e-6);
         assert!((report.average_visible_splats - 300.0).abs() < 1e-6);
         assert!((report.average_drawn_splats - 200.0).abs() < 1e-6);
+        assert!((report.average_tile_intersections - 400.0).abs() < 1e-6);
         assert!((report.observed_fps - 60.0).abs() < 1e-6);
         assert!((report.cpu_submit_fps_estimate - 500.0).abs() < 1e-6);
     }

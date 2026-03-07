@@ -31,4 +31,4 @@ gsplat_prepare_args \
   --benchmark-json "${report_path}" \
   "$@"
 
-exec cargo run --release -- "${GSPLAT_ARGS[@]}"
+exec cargo run --release --bin gsplat-rerun -- "${GSPLAT_ARGS[@]}"
